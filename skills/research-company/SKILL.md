@@ -374,15 +374,20 @@ focused on the security itself.
 
 ---
 
-## STEP 14: Per-ticker forecast track record (MANDATORY — comes before the overwrite in STEP 15)
+## STEP 14: Per-ticker forecast track record & research snapshot archiving (MANDATORY — comes before writing in STEP 15)
 
-Every name you form a real, actionable view on keeps a `~/vault/finance/notes/companies/{TICKER}/history.md` — an append-only **forecast track record** (oldest first, newest appended at the end). This is the standard, not an opt-in. Its purpose is calibration: record what we predicted, what actually happened, and what the gap says about how *we* forecast — so we stop being wrong the same way twice. `SQM/history.md` is the reference shape.
+Every name you form a real, actionable view on keeps a `~/vault/finance/notes/companies/{TICKER}/history.md` — an append-only **forecast track record** (oldest first, newest appended at the end). This is the standard, not an opt-in. Its purpose is calibration: record what we predicted, what actually happened, and what the gap says about how *we* forecast — so we stop being wrong the same way twice. `SQM/history.md` and `GRE.MC/history.md` are the reference shapes.
 
-**Do this before the OVERWRITE in STEP 15**, because the prior call is the thing you are grading:
+**Do this before updating the thesis in STEP 15**, because the prior call is the thing you are grading and archiving:
 
-1. **Capture the prior call.** From the existing `{TICKER}.md` / `{TICKER}/thesis.md`, read the prior verdict, conviction, scenario targets, and the explicit "Thesis breaks if…" / upgrade-trigger lines.
-2. **Promote to folder layout if still flat:** `git mv ~/vault/finance/notes/companies/{TICKER}.md ~/vault/finance/notes/companies/{TICKER}/thesis.md`, then create `history.md`. (Skip if already a folder.)
-3. **Append a reconciliation entry** using this shape:
+1. **Capture the prior call.** From the existing `{TICKER}.md` / `{TICKER}/thesis.md`, read the prior verdict, conviction, scenario targets, model provenance, and the explicit "Thesis breaks if…" / upgrade-trigger lines.
+2. **Promote to folder layout & archive the prior research snapshot:**
+   - If still a flat file: `mkdir -p ~/vault/finance/notes/companies/{TICKER}` and move `~/vault/finance/notes/companies/{TICKER}.md` to `~/vault/finance/notes/companies/{TICKER}/thesis.md`.
+   - **MANDATORY AUTOMATIC ARCHIVE:** Create `~/vault/finance/notes/companies/{TICKER}/snapshots/` if it does not already exist.
+   - Extract the prior analysis date from the existing thesis header (`Analysis Date:\s*(\d{4}-\d{2}-\d{2})`). If no date header exists, use the date of the last git commit touching that file.
+   - Copy the existing thesis verbatim to `~/vault/finance/notes/companies/{TICKER}/snapshots/{PRIOR_DATE}.md`.
+   - *Why this is mandatory:* Overwriting files destroys the exact prompt, agent signature, and model predictions of past analyses. Git alone is insufficient because querying past predictions across 100+ tickers requires complex git log scraping. Storing immutable markdown snapshots in `snapshots/` gives automated calibration scripts and future agent retros direct, frictionless access to past research to diagnose biases and measure model accuracy over time.
+3. **Append a reconciliation entry to `history.md`** using this shape:
 
 ```markdown
 ## YYYY-MM-DD — Reconciliation: {one-line what changed}. ${price}
@@ -398,21 +403,22 @@ Every name you form a real, actionable view on keeps a `~/vault/finance/notes/co
 
 If this is the **first** entry for a brand-new name (no prior call to grade), still create the file and log the initial call: the verdict, the falsifiable triggers, and a "Current expectation (to reconcile next time)" block. The grading starts next run.
 
-**Only skip this step** when the run is a routine refresh that left the verdict, conviction, and triggers unchanged AND nothing material happened since the last entry. When in doubt, append — a slightly noisy track record beats a lost data point on our own calibration.
+**Only skip the history entry** when the run is a routine refresh that left the verdict, conviction, and triggers unchanged AND nothing material happened since the last entry. (The snapshot archiving in step 2 is still executed whenever a material refresh occurs).
 
 ---
 
 ## STEP 15: Write the Note (output format)
 
-**Save to `~/vault/finance/notes/companies/{TICKER}.md`** — this is the SINGLE source of truth for each company's analysis.
-If the file already exists, STEP 14 has already captured and graded the prior call, so now OVERWRITE the thesis with the new analysis (the old version is in git history).
-If the ticker has supplementary files, they live in `~/vault/finance/notes/companies/{TICKER}/` (subdirectory) — don't touch those except `history.md`, which STEP 14 appends to.
+**Save to `~/vault/finance/notes/companies/{TICKER}/thesis.md`** (or `~/vault/finance/notes/companies/{TICKER}.md` if single-file, but folder layout with `thesis.md`, `history.md`, and `snapshots/` is required for any refreshed or covered ticker).
+
+The existing note must have already been copied to `snapshots/{PRIOR_DATE}.md` in STEP 14 before writing the new analysis.
 
 The note must begin with a provenance block, before the business primer. Record the
 actual researcher and runtime configuration used for this run. Never infer a model
 name, version, provider, reasoning setting, or tool configuration after the fact. If
 the runner did not expose a field, write `not recorded` for that field. Do not put
 API keys, tokens, or other secrets in the note.
+
 
 Template:
 
