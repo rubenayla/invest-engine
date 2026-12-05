@@ -159,10 +159,15 @@ def render_notes_page(
             <div class="plotter-picker-panel">
               <div class="metric-picker-row">
                 <div class="picker-input-wrap">
-                  <label for="plotterMetricSelect">Add Line Item:</label>
-                  <select id="plotterMetricSelect" class="plotter-select">
-                    <option value="">-- Choose any metric from statements --</option>
-                  </select>
+                  <label for="plotterMetricSearch">Add Line Item:</label>
+                  <div class="metric-combobox" id="plotterMetricCombobox">
+                    <div class="metric-search-box">
+                      <span class="metric-search-icon">🔍</span>
+                      <input type="text" id="plotterMetricSearch" class="plotter-search-input" placeholder="Search metrics (e.g. assets, liabilities, debt)..." autocomplete="off" spellcheck="false" />
+                      <button type="button" id="plotterMetricClearBtn" class="metric-clear-btn" title="Clear search" style="display:none;">&times;</button>
+                    </div>
+                    <div id="plotterMetricDropdown" class="metric-dropdown" role="listbox" style="display:none;"></div>
+                  </div>
                 </div>
                 <div class="picker-axis-wrap">
                   <label>Axis:</label>
@@ -1512,16 +1517,115 @@ tr.tikr-clickable-row.active-row .tikr-row-dot { opacity: 1; }
   flex: 1;
   min-width: 260px;
 }
-.picker-input-wrap label { font-size: 12px; font-weight: 600; }
-.plotter-select {
+.picker-input-wrap label { font-size: 12px; font-weight: 600; white-space: nowrap; }
+.metric-combobox {
+  position: relative;
   flex: 1;
-  padding: 6px 10px;
+  min-width: 240px;
+}
+.metric-search-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.metric-search-icon {
+  position: absolute;
+  left: 10px;
+  font-size: 13px;
+  opacity: 0.6;
+  pointer-events: none;
+}
+.plotter-search-input {
+  width: 100%;
+  padding: 7px 30px 7px 32px;
   font-size: 13px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--surface);
   color: var(--foreground);
   outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.plotter-search-input:focus {
+  border-color: var(--heading);
+  box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.2);
+}
+.metric-clear-btn {
+  position: absolute;
+  right: 6px;
+  background: none;
+  border: none;
+  color: var(--foreground);
+  opacity: 0.6;
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+.metric-clear-btn:hover { opacity: 1; background: rgba(127, 127, 127, 0.15); }
+.metric-dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  max-height: 320px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  z-index: 200;
+  padding: 4px;
+}
+.metric-group-header {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--foreground);
+  opacity: 0.55;
+  position: sticky;
+  top: -4px;
+  background: var(--surface);
+  z-index: 1;
+}
+.metric-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+  border-radius: 5px;
+  cursor: pointer;
+  color: var(--foreground);
+}
+.metric-option:hover, .metric-option.highlighted {
+  background: rgba(88, 166, 255, 0.16);
+  color: var(--strong);
+}
+.metric-option.already-added {
+  opacity: 0.6;
+}
+.metric-option-badge {
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.75;
+  white-space: nowrap;
+}
+.metric-match-hl {
+  background: rgba(88, 166, 255, 0.28);
+  color: var(--strong);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+.metric-empty {
+  padding: 14px 12px;
+  font-size: 13px;
+  opacity: 0.65;
+  text-align: center;
 }
 
 .picker-axis-wrap {
@@ -3048,6 +3152,118 @@ def _get_javascript() -> str:
     '#2da44e', '#0969da', '#f0883e', '#e3b341', '#a371f7'
   ];
 
+  let plotterMetricCatalog = [];
+  let plotterHighlightedIdx = -1;
+  let plotterFilteredItems = [];
+
+  function escapeMetricHtml(str) {
+    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function highlightMetricMatch(name, tokens) {
+    let safe = escapeMetricHtml(name);
+    if (!tokens.length) return safe;
+    const escapedTokens = tokens
+      .map(t => t.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&'))
+      .filter(Boolean);
+    if (!escapedTokens.length) return safe;
+    const re = new RegExp(`(${escapedTokens.join('|')})`, 'gi');
+    return safe.replace(re, '<span class="metric-match-hl">$1</span>');
+  }
+
+  function getSelectedPlotterAxis() {
+    return document.querySelector('input[name="plotterAxisChoice"]:checked')?.value || 'left';
+  }
+
+  function renderMetricDropdown(query) {
+    const dropdown = document.getElementById('plotterMetricDropdown');
+    if (!dropdown) return;
+
+    const q = (query || '').trim().toLowerCase();
+    const tokens = q ? q.split(/\\s+/).filter(Boolean) : [];
+
+    plotterFilteredItems = plotterMetricCatalog.filter(item => {
+      if (!tokens.length) return true;
+      const hay = `${item.name} ${item.group}`.toLowerCase();
+      return tokens.every(tok => hay.includes(tok));
+    });
+
+    if (!plotterFilteredItems.length) {
+      dropdown.innerHTML = `<div class="metric-empty">No metrics matching "${escapeMetricHtml(query)}"</div>`;
+      plotterHighlightedIdx = -1;
+      dropdown.style.display = 'block';
+      return;
+    }
+
+    const groups = [];
+    const groupMap = {};
+    plotterFilteredItems.forEach((item, flatIdx) => {
+      if (!groupMap[item.group]) {
+        groupMap[item.group] = [];
+        groups.push(item.group);
+      }
+      groupMap[item.group].push({ item, flatIdx });
+    });
+
+    if (plotterHighlightedIdx >= plotterFilteredItems.length) {
+      plotterHighlightedIdx = 0;
+    } else if (tokens.length && plotterHighlightedIdx < 0) {
+      plotterHighlightedIdx = 0;
+    }
+
+    let html = '';
+    groups.forEach(groupName => {
+      html += `<div class="metric-group-header">${escapeMetricHtml(groupName)}</div>`;
+      groupMap[groupName].forEach(({ item, flatIdx }) => {
+        const isAdded = activePlotterMetrics.some(m => m.name === item.name);
+        const isHl = flatIdx === plotterHighlightedIdx;
+        html += `
+          <div class="metric-option${isHl ? ' highlighted' : ''}${isAdded ? ' already-added' : ''}" data-flat-idx="${flatIdx}" role="option">
+            <span>${highlightMetricMatch(item.name, tokens)}</span>
+            <span class="metric-option-badge">${isAdded ? '✓ Plotted' : '+ Add'}</span>
+          </div>
+        `;
+      });
+    });
+
+    dropdown.innerHTML = html;
+    dropdown.style.display = 'block';
+
+    dropdown.querySelectorAll('.metric-option').forEach(el => {
+      el.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        const idx = parseInt(el.getAttribute('data-flat-idx'), 10);
+        const chosen = plotterFilteredItems[idx];
+        if (chosen) {
+          selectAndAddPlotterMetric(chosen.name);
+        }
+      });
+    });
+
+    const hlEl = dropdown.querySelector('.metric-option.highlighted');
+    if (hlEl) {
+      hlEl.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function closeMetricDropdown() {
+    const dropdown = document.getElementById('plotterMetricDropdown');
+    if (dropdown) dropdown.style.display = 'none';
+    plotterHighlightedIdx = -1;
+  }
+
+  function selectAndAddPlotterMetric(metricName) {
+    const searchInput = document.getElementById('plotterMetricSearch');
+    const clearBtn = document.getElementById('plotterMetricClearBtn');
+    addMetricToPlotter(metricName, getSelectedPlotterAxis());
+    if (searchInput) {
+      searchInput.value = '';
+      searchInput.focus();
+    }
+    if (clearBtn) clearBtn.style.display = 'none';
+    closeMetricDropdown();
+  }
+
   function setupCrossPlotterControls() {
     const presets = document.querySelectorAll('.plotter-presets-bar .preset-btn');
     presets.forEach(p => {
@@ -3058,20 +3274,89 @@ def _get_javascript() -> str:
       });
     });
 
-    const addBtn = document.getElementById('plotterAddMetricBtn');
-    if (addBtn) {
-      addBtn.addEventListener('click', () => {
-        const select = document.getElementById('plotterMetricSelect');
-        const axisChoice = document.querySelector('input[name="plotterAxisChoice"]:checked')?.value || 'left';
-        if (select && select.value) {
-          addMetricToPlotter(select.value, axisChoice);
+    const searchInput = document.getElementById('plotterMetricSearch');
+    const clearBtn = document.getElementById('plotterMetricClearBtn');
+    const combobox = document.getElementById('plotterMetricCombobox');
+
+    if (searchInput) {
+      searchInput.addEventListener('focus', () => {
+        renderMetricDropdown(searchInput.value);
+      });
+
+      searchInput.addEventListener('input', () => {
+        if (clearBtn) clearBtn.style.display = searchInput.value ? 'block' : 'none';
+        plotterHighlightedIdx = searchInput.value.trim() ? 0 : -1;
+        renderMetricDropdown(searchInput.value);
+      });
+
+      searchInput.addEventListener('keydown', (e) => {
+        const dropdown = document.getElementById('plotterMetricDropdown');
+        const isOpen = dropdown && dropdown.style.display !== 'none';
+
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          if (!isOpen) {
+            renderMetricDropdown(searchInput.value);
+          } else if (plotterFilteredItems.length) {
+            plotterHighlightedIdx = (plotterHighlightedIdx + 1) % plotterFilteredItems.length;
+            renderMetricDropdown(searchInput.value);
+          }
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (isOpen && plotterFilteredItems.length) {
+            plotterHighlightedIdx = plotterHighlightedIdx <= 0 ? plotterFilteredItems.length - 1 : plotterHighlightedIdx - 1;
+            renderMetricDropdown(searchInput.value);
+          }
+        } else if (e.key === 'Enter') {
+          if (isOpen && plotterFilteredItems.length) {
+            e.preventDefault();
+            const idx = plotterHighlightedIdx >= 0 ? plotterHighlightedIdx : 0;
+            const chosen = plotterFilteredItems[idx];
+            if (chosen) selectAndAddPlotterMetric(chosen.name);
+          }
+        } else if (e.key === 'Escape') {
+          closeMetricDropdown();
         }
       });
     }
 
-    const clearBtn = document.getElementById('plotterClearBtn');
-    if (clearBtn) {
+    if (clearBtn && searchInput) {
       clearBtn.addEventListener('click', () => {
+        searchInput.value = '';
+        clearBtn.style.display = 'none';
+        plotterHighlightedIdx = -1;
+        renderMetricDropdown('');
+        searchInput.focus();
+      });
+    }
+
+    document.addEventListener('click', (e) => {
+      if (combobox && !combobox.contains(e.target)) {
+        closeMetricDropdown();
+      }
+    });
+
+    const addBtn = document.getElementById('plotterAddMetricBtn');
+    if (addBtn) {
+      addBtn.addEventListener('click', () => {
+        if (!searchInput) return;
+        const q = searchInput.value.trim().toLowerCase();
+        if (!q) {
+          renderMetricDropdown('');
+          searchInput.focus();
+          return;
+        }
+        const exact = plotterMetricCatalog.find(i => i.name.toLowerCase() === q);
+        const target = exact || (plotterFilteredItems.length ? plotterFilteredItems[Math.max(0, plotterHighlightedIdx)] : null);
+        if (target) {
+          selectAndAddPlotterMetric(target.name);
+        }
+      });
+    }
+
+    const clearPlotBtn = document.getElementById('plotterClearBtn');
+    if (clearPlotBtn) {
+      clearPlotBtn.addEventListener('click', () => {
         activePlotterMetrics = [];
         renderPlotterChips();
         renderPlotterChart();
@@ -3096,31 +3381,26 @@ def _get_javascript() -> str:
       curBadge.textContent = `Currency: ${code} (${symbol.trim()})`;
     }
 
-    const select = document.getElementById('plotterMetricSelect');
-    if (!select) return;
-
-    select.innerHTML = '<option value="">-- Choose any metric from statements --</option>';
-
     const incRows = normalizeStatementRows(data.income);
     const balRows = normalizeStatementRows(data.balance_sheet);
     const cfRows = normalizeStatementRows(data.cashflow);
 
-    function addOptGroup(label, rows) {
-      if (!rows.length) return;
-      const group = document.createElement('optgroup');
-      group.label = label;
+    plotterMetricCatalog = [];
+    function pushGroup(label, rows) {
       rows.forEach(r => {
-        const opt = document.createElement('option');
-        opt.value = r.name;
-        opt.textContent = r.name;
-        group.appendChild(opt);
+        plotterMetricCatalog.push({ name: r.name, group: label });
       });
-      select.appendChild(group);
     }
 
-    addOptGroup('Income Statement', incRows);
-    addOptGroup('Balance Sheet', balRows);
-    addOptGroup('Cash Flow Statement', cfRows);
+    pushGroup('Income Statement', incRows);
+    pushGroup('Balance Sheet', balRows);
+    pushGroup('Cash Flow Statement', cfRows);
+
+    const searchInput = document.getElementById('plotterMetricSearch');
+    const clearBtn = document.getElementById('plotterMetricClearBtn');
+    if (searchInput) searchInput.value = '';
+    if (clearBtn) clearBtn.style.display = 'none';
+    closeMetricDropdown();
 
     // Apply default preset (Growth vs Debt)
     applyPlotterPreset('growth-debt');
