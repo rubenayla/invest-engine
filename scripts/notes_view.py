@@ -163,7 +163,7 @@ def render_notes_page(
                   <div class="metric-combobox" id="plotterMetricCombobox">
                     <div class="metric-search-box">
                       <span class="metric-search-icon">🔍</span>
-                      <input type="text" id="plotterMetricSearch" class="plotter-search-input" placeholder="Search metrics (e.g. assets, liabilities, debt)..." autocomplete="off" spellcheck="false" />
+                      <input type="text" id="plotterMetricSearch" class="plotter-search-input" placeholder="Search metrics or formula (e.g. equity / shares)..." autocomplete="off" spellcheck="false" />
                       <button type="button" id="plotterMetricClearBtn" class="metric-clear-btn" title="Clear search" style="display:none;">&times;</button>
                     </div>
                     <div id="plotterMetricDropdown" class="metric-dropdown" role="listbox" style="display:none;"></div>
@@ -185,7 +185,7 @@ def render_notes_page(
               <canvas id="crossPlotterCanvas"></canvas>
             </div>
             <div class="plotter-footer-hint">
-              <span>💡 Tip: Combine income, balance sheet, and cash flow line items simultaneously with dual independent Y-axes.</span>
+              <span>💡 Tip: Combine statements with dual Y-axes, or type a formula like <code>equity / shares</code> or <code>(net income / equity) * 100</code>.</span>
             </div>
           </div>
         </section>
@@ -1626,6 +1626,17 @@ tr.tikr-clickable-row.active-row .tikr-row-dot { opacity: 1; }
   font-size: 13px;
   opacity: 0.65;
   text-align: center;
+}
+.metric-formula-option {
+  background: rgba(188, 140, 255, 0.12);
+  border: 1px solid rgba(188, 140, 255, 0.35);
+  margin-bottom: 4px;
+}
+.metric-formula-option.invalid {
+  background: rgba(248, 81, 73, 0.08);
+  border-color: rgba(248, 81, 73, 0.3);
+  opacity: 0.85;
+  cursor: default;
 }
 
 .picker-axis-wrap {
@@ -3173,6 +3184,212 @@ def _get_javascript() -> str:
   let plotterMetricCatalog = [];
   let plotterHighlightedIdx = -1;
   let plotterFilteredItems = [];
+  let plotterLastFormula = null;
+
+  const CANONICAL_METRIC_PRIORITY = [
+    'Total Revenue', 'Operating Revenue', 'EBITDA', 'Operating Income',
+    'Net Income', 'Common Stock Equity', 'Stockholders Equity',
+    'Total Assets', 'Total Liabilities Net Minority Interest',
+    'Total Debt', 'Net Debt', 'Cash And Cash Equivalents',
+    'Operating Cash Flow', 'Free Cash Flow', 'Capital Expenditure',
+    'Diluted Average Shares', 'Basic Average Shares', 'Diluted EPS'
+  ];
+
+  function isFormulaInput(query) {
+    const raw = (query || '').trim();
+    if (!raw) return false;
+    if (raw.startsWith('=')) return true;
+    if (plotterMetricCatalog.some(i => i.name.toLowerCase() === raw.toLowerCase())) return false;
+    return /[+*/()=]/.test(raw) || /\\s-\\s/.test(raw);
+  }
+
+  function resolveFormulaTerm(rawTerm) {
+    const clean = (rawTerm || '').trim();
+    if (!clean) return { type: 'empty', raw: clean };
+    if (/^[+-]?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$/.test(clean)) {
+      return { type: 'number', value: Number(clean), raw: clean };
+    }
+    const lower = clean.toLowerCase();
+    const exact = plotterMetricCatalog.find(i => i.name.toLowerCase() === lower);
+    if (exact) return { type: 'metric', name: exact.name, raw: clean };
+
+    const tokens = lower.split(/\\s+/).filter(Boolean);
+    const matches = plotterMetricCatalog.filter(item => {
+      const hay = item.name.toLowerCase();
+      return tokens.every(tok => hay.includes(tok));
+    });
+    if (!matches.length) return { type: 'unresolved', raw: clean };
+
+    matches.sort((a, b) => {
+      const aPri = CANONICAL_METRIC_PRIORITY.indexOf(a.name);
+      const bPri = CANONICAL_METRIC_PRIORITY.indexOf(b.name);
+      if (aPri !== -1 && bPri === -1) return -1;
+      if (bPri !== -1 && aPri === -1) return 1;
+      if (aPri !== -1 && bPri !== -1 && aPri !== bPri) return aPri - bPri;
+      return a.name.length - b.name.length;
+    });
+    return { type: 'metric', name: matches[0].name, raw: clean };
+  }
+
+  function tokenizeFormula(expr) {
+    const tokens = [];
+    let i = 0;
+    while (i < expr.length) {
+      const ch = expr[i];
+      if (/\\s/.test(ch)) {
+        i++;
+        continue;
+      }
+      if ('+-*/()'.includes(ch)) {
+        // Unary minus if at start or after operator or '('
+        const prev = tokens[tokens.length - 1];
+        if (ch === '-' && (!prev || prev.type === 'op' || prev.type === 'lparen')) {
+          // Read number if followed by digits, otherwise 0 - ...
+          const numMatch = expr.slice(i + 1).match(/^\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?/);
+          if (numMatch && (!tokens.length || prev?.type === 'op' || prev?.type === 'lparen')) {
+            tokens.push({ type: 'number', value: -Number(numMatch[0]) });
+            i += 1 + numMatch[0].length;
+            continue;
+          }
+        }
+        if (ch === '(') tokens.push({ type: 'lparen' });
+        else if (ch === ')') tokens.push({ type: 'rparen' });
+        else tokens.push({ type: 'op', value: ch });
+        i++;
+        continue;
+      }
+      // Read term up to next operator or paren
+      let j = i;
+      while (j < expr.length && !'+-*/()'.includes(expr[j])) {
+        j++;
+      }
+      const rawTerm = expr.slice(i, j).trim();
+      if (rawTerm) {
+        tokens.push(resolveFormulaTerm(rawTerm));
+      }
+      i = j;
+    }
+    return tokens;
+  }
+
+  function toFormulaRpn(tokens) {
+    const out = [];
+    const ops = [];
+    const prec = { '+': 1, '-': 1, '*': 2, '/': 2 };
+    for (const tok of tokens) {
+      if (tok.type === 'number' || tok.type === 'metric') {
+        out.push(tok);
+      } else if (tok.type === 'op') {
+        while (ops.length && ops[ops.length - 1].type === 'op' && prec[ops[ops.length - 1].value] >= prec[tok.value]) {
+          out.push(ops.pop());
+        }
+        ops.push(tok);
+      } else if (tok.type === 'lparen') {
+        ops.push(tok);
+      } else if (tok.type === 'rparen') {
+        while (ops.length && ops[ops.length - 1].type !== 'lparen') {
+          out.push(ops.pop());
+        }
+        if (!ops.length) return null; // mismatched paren
+        ops.pop();
+      } else {
+        return null;
+      }
+    }
+    while (ops.length) {
+      const top = ops.pop();
+      if (top.type === 'lparen') return null;
+      out.push(top);
+    }
+    // Validate stack simulation
+    let depth = 0;
+    for (const tok of out) {
+      if (tok.type === 'number' || tok.type === 'metric') depth++;
+      else if (tok.type === 'op') {
+        if (depth < 2) return null;
+        depth--;
+      }
+    }
+    return depth === 1 ? out : null;
+  }
+
+  function evalFormulaRpn(rpn, getMetricVal) {
+    const stack = [];
+    for (const tok of rpn) {
+      if (tok.type === 'number') {
+        stack.push(tok.value);
+      } else if (tok.type === 'metric') {
+        const v = getMetricVal(tok.name);
+        if (v === null || v === undefined || isNaN(v)) return null;
+        stack.push(Number(v));
+      } else if (tok.type === 'op') {
+        const b = stack.pop();
+        const a = stack.pop();
+        if (a === null || b === null || a === undefined || b === undefined) return null;
+        if (tok.value === '+') stack.push(a + b);
+        else if (tok.value === '-') stack.push(a - b);
+        else if (tok.value === '*') stack.push(a * b);
+        else if (tok.value === '/') {
+          if (b === 0) return null;
+          stack.push(a / b);
+        }
+      }
+    }
+    const res = stack.length === 1 ? stack[0] : null;
+    return (res !== null && isFinite(res)) ? res : null;
+  }
+
+  function parsePlotterFormula(rawQuery) {
+    const expr = (rawQuery || '').trim().replace(/^=+/, '').trim();
+    if (!expr) return { valid: false, label: '', rpn: null, unresolved: [], unitType: 'currency' };
+    const tokens = tokenizeFormula(expr);
+    const unresolved = tokens.filter(t => t.type === 'unresolved').map(t => t.raw);
+    const hasMetric = tokens.some(t => t.type === 'metric');
+    const rpn = (!unresolved.length && hasMetric) ? toFormulaRpn(tokens) : null;
+
+    const displayParts = tokens.map(t => {
+      if (t.type === 'metric') return t.name;
+      if (t.type === 'number') return String(t.value);
+      if (t.type === 'op') return ` ${t.value} `;
+      if (t.type === 'lparen') return '(';
+      if (t.type === 'rparen') return ')';
+      if (t.type === 'unresolved') return `?${t.raw}?`;
+      return '';
+    });
+    const label = displayParts.join('').replace(/\\s+/g, ' ').trim();
+
+    // Infer unit type for formatting
+    let unitType = 'currency';
+    const hasDiv = tokens.some(t => t.type === 'op' && t.value === '/');
+    const hasMul100 = tokens.some((t, idx) =>
+      t.type === 'number' && t.value === 100 &&
+      ((tokens[idx - 1]?.type === 'op' && tokens[idx - 1]?.value === '*') ||
+       (tokens[idx + 1]?.type === 'op' && tokens[idx + 1]?.value === '*'))
+    );
+    if (hasMul100) {
+      unitType = 'percent';
+    } else if (hasDiv) {
+      const divIdx = tokens.findIndex(t => t.type === 'op' && t.value === '/');
+      const rhsMetrics = tokens.slice(divIdx + 1).filter(t => t.type === 'metric');
+      const dividesByShares = rhsMetrics.some(m => m.name.toLowerCase().includes('shares'));
+      unitType = dividesByShares ? 'currency' : 'ratio';
+    }
+
+    return {
+      valid: Boolean(rpn && unresolved.length === 0 && hasMetric),
+      label,
+      rpn,
+      unresolved,
+      unitType,
+    };
+  }
+
+  function getLastFormulaSegment(query) {
+    const raw = (query || '').replace(/^=+/, '');
+    const m = raw.match(/^(.*[+\\-*/(]\\s*)([^+\\-*/()]*)$/);
+    if (m) return { prefix: (query.trim().startsWith('=') ? '=' : '') + m[1], term: m[2] };
+    return { prefix: '', term: raw };
+  }
 
   function escapeMetricHtml(str) {
     return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -3197,7 +3414,19 @@ def _get_javascript() -> str:
     const dropdown = document.getElementById('plotterMetricDropdown');
     if (!dropdown) return;
 
-    const q = (query || '').trim().toLowerCase();
+    const rawQuery = query || '';
+    const formulaMode = isFormulaInput(rawQuery);
+    plotterLastFormula = formulaMode ? parsePlotterFormula(rawQuery) : null;
+
+    let searchTerm = rawQuery;
+    let formulaPrefix = '';
+    if (formulaMode) {
+      const seg = getLastFormulaSegment(rawQuery);
+      formulaPrefix = seg.prefix;
+      searchTerm = seg.term;
+    }
+
+    const q = searchTerm.trim().toLowerCase();
     const tokens = q ? q.split(/\\s+/).filter(Boolean) : [];
 
     plotterFilteredItems = plotterMetricCatalog.filter(item => {
@@ -3206,10 +3435,36 @@ def _get_javascript() -> str:
       return tokens.every(tok => hay.includes(tok));
     });
 
+    let html = '';
+    if (formulaMode && plotterLastFormula) {
+      const f = plotterLastFormula;
+      if (f.valid) {
+        const isAdded = activePlotterMetrics.some(m => m.name === f.label);
+        html += `
+          <div class="metric-option metric-formula-option${plotterHighlightedIdx === -1 ? ' highlighted' : ''}" data-formula-submit="1" role="option">
+            <span><strong>ƒx</strong> ${escapeMetricHtml(f.label)}</span>
+            <span class="metric-option-badge">${isAdded ? '✓ Plotted' : '+ Plot Formula'}</span>
+          </div>
+        `;
+      } else {
+        const reason = f.unresolved.length ? `Unknown: ${f.unresolved.join(', ')}` : 'Finish typing formula…';
+        html += `
+          <div class="metric-option metric-formula-option invalid" role="option">
+            <span><strong>ƒx</strong> ${escapeMetricHtml(f.label || rawQuery)}</span>
+            <span class="metric-option-badge">${escapeMetricHtml(reason)}</span>
+          </div>
+        `;
+      }
+    }
+
     if (!plotterFilteredItems.length) {
-      dropdown.innerHTML = `<div class="metric-empty">No metrics matching "${escapeMetricHtml(query)}"</div>`;
+      if (!html) {
+        html = `<div class="metric-empty">No metrics matching "${escapeMetricHtml(rawQuery)}"</div>`;
+      }
+      dropdown.innerHTML = html;
       plotterHighlightedIdx = -1;
       dropdown.style.display = 'block';
+      bindDropdownHandlers(dropdown, formulaMode, formulaPrefix);
       return;
     }
 
@@ -3225,20 +3480,19 @@ def _get_javascript() -> str:
 
     if (plotterHighlightedIdx >= plotterFilteredItems.length) {
       plotterHighlightedIdx = 0;
-    } else if (tokens.length && plotterHighlightedIdx < 0) {
+    } else if (!formulaMode && tokens.length && plotterHighlightedIdx < 0) {
       plotterHighlightedIdx = 0;
     }
 
-    let html = '';
     groups.forEach(groupName => {
       html += `<div class="metric-group-header">${escapeMetricHtml(groupName)}</div>`;
       groupMap[groupName].forEach(({ item, flatIdx }) => {
         const isAdded = activePlotterMetrics.some(m => m.name === item.name);
         const isHl = flatIdx === plotterHighlightedIdx;
         html += `
-          <div class="metric-option${isHl ? ' highlighted' : ''}${isAdded ? ' already-added' : ''}" data-flat-idx="${flatIdx}" role="option">
+          <div class="metric-option${isHl ? ' highlighted' : ''}${isAdded && !formulaMode ? ' already-added' : ''}" data-flat-idx="${flatIdx}" role="option">
             <span>${highlightMetricMatch(item.name, tokens)}</span>
-            <span class="metric-option-badge">${isAdded ? '✓ Plotted' : '+ Add'}</span>
+            <span class="metric-option-badge">${formulaMode ? 'Insert' : (isAdded ? '✓ Plotted' : '+ Add')}</span>
           </div>
         `;
       });
@@ -3246,17 +3500,7 @@ def _get_javascript() -> str:
 
     dropdown.innerHTML = html;
     dropdown.style.display = 'block';
-
-    dropdown.querySelectorAll('.metric-option').forEach(el => {
-      el.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        const idx = parseInt(el.getAttribute('data-flat-idx'), 10);
-        const chosen = plotterFilteredItems[idx];
-        if (chosen) {
-          selectAndAddPlotterMetric(chosen.name);
-        }
-      });
-    });
+    bindDropdownHandlers(dropdown, formulaMode, formulaPrefix);
 
     const hlEl = dropdown.querySelector('.metric-option.highlighted');
     if (hlEl) {
@@ -3264,16 +3508,60 @@ def _get_javascript() -> str:
     }
   }
 
+  function bindDropdownHandlers(dropdown, formulaMode, formulaPrefix) {
+    const formulaEl = dropdown.querySelector('[data-formula-submit="1"]');
+    if (formulaEl) {
+      formulaEl.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        if (plotterLastFormula && plotterLastFormula.valid) {
+          selectAndAddPlotterFormula(plotterLastFormula);
+        }
+      });
+    }
+
+    dropdown.querySelectorAll('.metric-option[data-flat-idx]').forEach(el => {
+      el.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        const idx = parseInt(el.getAttribute('data-flat-idx'), 10);
+        const chosen = plotterFilteredItems[idx];
+        if (!chosen) return;
+        if (formulaMode) {
+          const searchInput = document.getElementById('plotterMetricSearch');
+          if (searchInput) {
+            searchInput.value = formulaPrefix + chosen.name;
+            searchInput.focus();
+            renderMetricDropdown(searchInput.value);
+          }
+        } else {
+          selectAndAddPlotterMetric(chosen.name);
+        }
+      });
+    });
+  }
+
   function closeMetricDropdown() {
     const dropdown = document.getElementById('plotterMetricDropdown');
     if (dropdown) dropdown.style.display = 'none';
     plotterHighlightedIdx = -1;
+    plotterLastFormula = null;
   }
 
   function selectAndAddPlotterMetric(metricName) {
     const searchInput = document.getElementById('plotterMetricSearch');
     const clearBtn = document.getElementById('plotterMetricClearBtn');
     addMetricToPlotter(metricName, getSelectedPlotterAxis());
+    if (searchInput) {
+      searchInput.value = '';
+      searchInput.focus();
+    }
+    if (clearBtn) clearBtn.style.display = 'none';
+    closeMetricDropdown();
+  }
+
+  function selectAndAddPlotterFormula(parsedFormula) {
+    const searchInput = document.getElementById('plotterMetricSearch');
+    const clearBtn = document.getElementById('plotterMetricClearBtn');
+    addMetricToPlotter(parsedFormula.label, getSelectedPlotterAxis(), parsedFormula);
     if (searchInput) {
       searchInput.value = '';
       searchInput.focus();
@@ -3303,13 +3591,14 @@ def _get_javascript() -> str:
 
       searchInput.addEventListener('input', () => {
         if (clearBtn) clearBtn.style.display = searchInput.value ? 'block' : 'none';
-        plotterHighlightedIdx = searchInput.value.trim() ? 0 : -1;
+        plotterHighlightedIdx = isFormulaInput(searchInput.value) ? -1 : (searchInput.value.trim() ? 0 : -1);
         renderMetricDropdown(searchInput.value);
       });
 
       searchInput.addEventListener('keydown', (e) => {
         const dropdown = document.getElementById('plotterMetricDropdown');
         const isOpen = dropdown && dropdown.style.display !== 'none';
+        const formulaMode = isFormulaInput(searchInput.value);
 
         if (e.key === 'ArrowDown') {
           e.preventDefault();
@@ -3325,9 +3614,29 @@ def _get_javascript() -> str:
             plotterHighlightedIdx = plotterHighlightedIdx <= 0 ? plotterFilteredItems.length - 1 : plotterHighlightedIdx - 1;
             renderMetricDropdown(searchInput.value);
           }
+        } else if (e.key === 'Tab' && isOpen && formulaMode && plotterFilteredItems.length && plotterHighlightedIdx >= 0) {
+          e.preventDefault();
+          const chosen = plotterFilteredItems[plotterHighlightedIdx];
+          if (chosen) {
+            const seg = getLastFormulaSegment(searchInput.value);
+            searchInput.value = seg.prefix + chosen.name;
+            renderMetricDropdown(searchInput.value);
+          }
         } else if (e.key === 'Enter') {
-          if (isOpen && plotterFilteredItems.length) {
-            e.preventDefault();
+          e.preventDefault();
+          if (formulaMode) {
+            const parsed = plotterLastFormula || parsePlotterFormula(searchInput.value);
+            if (parsed && parsed.valid) {
+              selectAndAddPlotterFormula(parsed);
+            } else if (isOpen && plotterFilteredItems.length && plotterHighlightedIdx >= 0) {
+              const chosen = plotterFilteredItems[plotterHighlightedIdx];
+              if (chosen) {
+                const seg = getLastFormulaSegment(searchInput.value);
+                searchInput.value = seg.prefix + chosen.name;
+                renderMetricDropdown(searchInput.value);
+              }
+            }
+          } else if (isOpen && plotterFilteredItems.length) {
             const idx = plotterHighlightedIdx >= 0 ? plotterHighlightedIdx : 0;
             const chosen = plotterFilteredItems[idx];
             if (chosen) selectAndAddPlotterMetric(chosen.name);
@@ -3358,12 +3667,23 @@ def _get_javascript() -> str:
     if (addBtn) {
       addBtn.addEventListener('click', () => {
         if (!searchInput) return;
-        const q = searchInput.value.trim().toLowerCase();
-        if (!q) {
+        const raw = searchInput.value.trim();
+        if (!raw) {
           renderMetricDropdown('');
           searchInput.focus();
           return;
         }
+        if (isFormulaInput(raw)) {
+          const parsed = parsePlotterFormula(raw);
+          if (parsed && parsed.valid) {
+            selectAndAddPlotterFormula(parsed);
+          } else {
+            renderMetricDropdown(raw);
+            searchInput.focus();
+          }
+          return;
+        }
+        const q = raw.toLowerCase();
         const exact = plotterMetricCatalog.find(i => i.name.toLowerCase() === q);
         const target = exact || (plotterFilteredItems.length ? plotterFilteredItems[Math.max(0, plotterHighlightedIdx)] : null);
         if (target) {
@@ -3479,7 +3799,23 @@ def _get_javascript() -> str:
     renderPlotterChart();
   }
 
-  function addMetricToPlotter(metricName, axis) {
+  function getMetricUnitType(m) {
+    if (m.unitType) return m.unitType;
+    return isMetricPercent(m.name) ? 'percent' : 'currency';
+  }
+
+  function formatPlotterValue(val, unitType, currSym, compact) {
+    if (val === null || val === undefined || isNaN(val)) return 'N/A';
+    if (unitType === 'percent') {
+      return formatNumber(val, compact) + '%';
+    }
+    if (unitType === 'ratio') {
+      return formatNumber(val, compact) + '×';
+    }
+    return formatNumber(val, compact, currSym);
+  }
+
+  function addMetricToPlotter(metricName, axis, formulaObj) {
     if (activePlotterMetrics.some(m => m.name === metricName)) return;
     const color = nextDistinctPlotterColor();
     activePlotterMetrics.push({
@@ -3487,6 +3823,8 @@ def _get_javascript() -> str:
       axis: axis || 'left',
       type: 'line',
       color: color,
+      rpn: formulaObj ? formulaObj.rpn : null,
+      unitType: formulaObj ? formulaObj.unitType : null,
     });
     renderPlotterChips();
     renderPlotterChart();
@@ -3504,12 +3842,12 @@ def _get_javascript() -> str:
     const { symbol: currSym } = getCompanyCurrency();
     let html = '';
     activePlotterMetrics.forEach((m, idx) => {
-      const isPct = isMetricPercent(m.name);
-      const unitTag = isPct ? '%' : currSym.trim();
+      const uType = getMetricUnitType(m);
+      const unitTag = uType === 'percent' ? '%' : (uType === 'ratio' ? '×' : currSym.trim());
       html += `
         <div class="metric-chip">
           <span class="chip-dot" style="background:${m.color}"></span>
-          <span>${m.name}</span>
+          <span>${m.rpn ? '<strong>ƒx</strong> ' : ''}${escapeMetricHtml(m.name)}</span>
           <span style="font-size:11px;opacity:0.75;font-weight:600;padding:1px 5px;background:rgba(255,255,255,0.08);border-radius:3px;">${unitTag}</span>
           <span class="chip-axis-badge">${m.axis === 'right' ? 'Y2 Right' : 'Y1 Left'}</span>
           <button class="chip-remove-btn" data-index="${idx}" title="Remove metric">&times;</button>
@@ -3551,37 +3889,54 @@ def _get_javascript() -> str:
     const leftMetrics = activePlotterMetrics.filter(m => m.axis !== 'right');
     const rightMetrics = activePlotterMetrics.filter(m => m.axis === 'right');
 
-    const leftIsPct = leftMetrics.length > 0 && leftMetrics.every(m => isMetricPercent(m.name));
-    const rightIsPct = rightMetrics.length > 0 && rightMetrics.every(m => isMetricPercent(m.name));
+    function axisUnitType(metrics) {
+      if (!metrics.length) return 'currency';
+      const first = getMetricUnitType(metrics[0]);
+      return metrics.every(m => getMetricUnitType(m) === first) ? first : 'currency';
+    }
+    const leftUnit = axisUnitType(leftMetrics);
+    const rightUnit = axisUnitType(rightMetrics);
+    const unitCodeLabel = (u) => u === 'percent' ? '%' : (u === 'ratio' ? 'Ratio' : currCode);
 
     let y1Title = '';
     if (leftMetrics.length === 1) {
-      y1Title = `${leftMetrics[0].name} (${leftIsPct ? '%' : currCode})`;
+      y1Title = `${leftMetrics[0].name} (${unitCodeLabel(leftUnit)})`;
     } else if (leftMetrics.length > 1) {
-      y1Title = `Left Axis (${leftIsPct ? '%' : currCode})`;
+      y1Title = `Left Axis (${unitCodeLabel(leftUnit)})`;
     }
 
     let y2Title = '';
     if (rightMetrics.length === 1) {
-      y2Title = `${rightMetrics[0].name} (${rightIsPct ? '%' : currCode})`;
+      y2Title = `${rightMetrics[0].name} (${unitCodeLabel(rightUnit)})`;
     } else if (rightMetrics.length > 1) {
-      y2Title = `Right Axis (${rightIsPct ? '%' : currCode})`;
+      y2Title = `Right Axis (${unitCodeLabel(rightUnit)})`;
     }
 
     const isLineMode = plotterChartType === 'line';
 
+    const rowByName = {};
+    allRows.forEach(r => { rowByName[r.name] = r; });
+
     const datasets = [];
     activePlotterMetrics.forEach(m => {
-      const row = allRows.find(r => r.name === m.name);
-      if (!row) return;
-
-      const series = sortedDates.map(d => {
-        const val = row.values[d];
-        return (val !== null && val !== undefined && !isNaN(val)) ? Number(val) : null;
-      });
+      let series;
+      if (m.rpn) {
+        series = sortedDates.map(d => evalFormulaRpn(m.rpn, (name) => {
+          const r = rowByName[name];
+          return r ? r.values[d] : null;
+        }));
+      } else {
+        const row = rowByName[m.name];
+        if (!row) return;
+        series = sortedDates.map(d => {
+          const val = row.values[d];
+          return (val !== null && val !== undefined && !isNaN(val)) ? Number(val) : null;
+        });
+      }
 
       datasets.push({
         label: m.name,
+        unitType: getMetricUnitType(m),
         data: series,
         yAxisID: m.axis === 'right' ? 'y2' : 'y1',
         type: plotterChartType,
@@ -3622,10 +3977,8 @@ def _get_javascript() -> str:
           tooltip: {
             callbacks: {
               label: (ctx) => {
-                const isPct = isMetricPercent(ctx.dataset.label);
-                const formatted = isPct
-                  ? (formatNumber(ctx.raw, true) + (ctx.raw !== null && ctx.raw !== undefined && !isNaN(ctx.raw) ? '%' : ''))
-                  : formatNumber(ctx.raw, true, currSym);
+                const uType = ctx.dataset.unitType || (isMetricPercent(ctx.dataset.label) ? 'percent' : 'currency');
+                const formatted = formatPlotterValue(ctx.raw, uType, currSym, true);
                 return ` ${ctx.dataset.label}: ${formatted}`;
               },
             },
@@ -3649,7 +4002,7 @@ def _get_javascript() -> str:
             },
             ticks: {
               color: textColor,
-              callback: (val) => leftIsPct ? val + '%' : formatNumber(val, true, currSym),
+              callback: (val) => formatPlotterValue(val, leftUnit, currSym, true),
             },
           },
           y2: {
@@ -3666,7 +4019,7 @@ def _get_javascript() -> str:
             },
             ticks: {
               color: textColor,
-              callback: (val) => rightIsPct ? val + '%' : formatNumber(val, true, currSym),
+              callback: (val) => formatPlotterValue(val, rightUnit, currSym, true),
             },
           },
         },
