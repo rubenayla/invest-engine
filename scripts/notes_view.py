@@ -3148,9 +3148,27 @@ def _get_javascript() -> str:
 
   // --- CROSS-PLOTTER PANEL ---
   const PALETTE = [
-    '#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#f85149',
-    '#2da44e', '#0969da', '#f0883e', '#e3b341', '#a371f7'
+    '#58a6ff', // blue
+    '#3fb950', // green
+    '#f0883e', // orange
+    '#bc8cff', // purple
+    '#f85149', // red
+    '#22d3ee', // cyan
+    '#f778ba', // pink
+    '#e3b341', // yellow
+    '#2dd4bf', // teal
+    '#818cf8', // indigo
+    '#a3e635', // lime
+    '#fb7185', // coral
   ];
+
+  function nextDistinctPlotterColor() {
+    const used = new Set(activePlotterMetrics.map(m => m.color));
+    const available = PALETTE.find(c => !used.has(c));
+    if (available) return available;
+    const hue = Math.round((activePlotterMetrics.length * 137.508) % 360);
+    return `hsl(${hue}, 78%, 60%)`;
+  }
 
   let plotterMetricCatalog = [];
   let plotterHighlightedIdx = -1;
@@ -3463,7 +3481,7 @@ def _get_javascript() -> str:
 
   function addMetricToPlotter(metricName, axis) {
     if (activePlotterMetrics.some(m => m.name === metricName)) return;
-    const color = PALETTE[activePlotterMetrics.length % PALETTE.length];
+    const color = nextDistinctPlotterColor();
     activePlotterMetrics.push({
       name: metricName,
       axis: axis || 'left',
