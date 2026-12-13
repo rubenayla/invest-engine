@@ -1,6 +1,6 @@
 ---
 name: research-company
-description: Deep-dive public-equity research for a company ticker, including a concise visual company brief, primary-source earnings evidence, valuation, risks, catalysts, scenarios, and a BUY/WATCH/PASS verdict. Use for listed-company research, not general web research.
+description: Deep-dive public-equity research for a company ticker (or a quota-budgeted batch of tickers such as `/research 50%` or "research stocks up to 50% tokens"), including a concise visual company brief, primary-source earnings evidence, valuation, risks, catalysts, scenarios, and a BUY/WATCH/PASS verdict. Use for listed-company research, not general web research.
 ---
 
 # Research Company TICKER — Deep dive on one listed company
@@ -23,6 +23,48 @@ can use separate paths but concurrent git index operations still conflict. The
 coordinator reviews the isolated outputs, then commits and pushes them together. This
 makes several ticker runs safe to execute concurrently without worktrees or shared-file
 coordination.
+
+## Quota-budgeted batch mode (`/research <pct>%`, "research up to X% tokens")
+
+When the user asks to run multi-stock research up to a percentage of their session or
+window quota (e.g. `/research 50%`, "research stocks until 50% tokens", "spend ~30% of
+quota on stocks"), act as the **coordinator** and run a bounded, wave-based fan-out via
+`run_workflow` (1 `flash` agent per stock) instead of launching a giant unpaced batch:
+
+1. **Candidate selection (zero LLM tokens):**
+   - Prioritize unresearched names from `~/vault/finance/notes/portfolio/watchlist.md`
+     (`## Next to research`), then top ML + classic valuation agreement candidates from
+     PostgreSQL `valuation_results` (excluding penny stocks `< $10` and any ticker with
+     an `llm_deep_analysis` row or thesis updated within the last **14 days**).
+2. **Quota-to-stock budget sizing (approximate, no live quota API):**
+   - Antigravity does not expose a live `% quota remaining` endpoint to agents, so size
+     the target count from the empirically calibrated cost of one full `research-company`
+     run on `flash` (thesis + primary-source web fetch + `yfinance` + DB save + HTML brief):
+     - **Baseline calibration:** **~16 stocks ≈ 100%** of a 4-hour `flash` quota window
+       (~6.25% per stock; calibrated 2026-12-12 when Wave 1–2 = 16 stocks succeeded and
+       Wave 3 hit HTTP 429).
+     - **Target count:** `target_stocks = max(1, round(budget_pct / 100 * 16))`
+       (e.g. `25%` → 4 stocks, `50%` → 8 stocks, `75%` → 12 stocks).
+     - If the user states their current remaining quota and a floor (e.g. "I'm at 80%,
+       stop around 30%"), use the delta (`50%` → 8 stocks).
+     - For heavier models (`inherit` / `pro`), halve the stock budget (`~8 stocks ≈ 100%`).
+3. **Small-wave pacing & graceful 429 halt (never drop half-done work):**
+   - Execute in **small waves of 2–4 concurrent agents** (never > 4 in parallel for
+     budgeted runs, and 1–2 for the final wave so you don't overshoot).
+   - Wrap each worker call in `try/except` inside `run_workflow` so a single ticker error
+     never cancels sibling agents in the same wave.
+   - **Immediate circuit breaker:** After each wave, inspect results. If ANY agent in the
+     wave hits `RESOURCE_EXHAUSTED` / HTTP `429` (quota reached), **stop immediately** —
+     do not launch subsequent waves. Preserve all completed tickers and proceed directly
+     to the synthesis pass.
+   - Let in-flight agents finish their current ticker cleanly rather than cancelling them
+     mid-analysis; slight overshoot of 1–2 stocks is acceptable to avoid half-done files.
+4. **Coordinator synthesis pass (always runs after the final wave):**
+   - Summarize all completed tickers (verdict, conviction, quality, EV, entry/thesis-break).
+   - Sync `~/vault/finance/notes/portfolio/watchlist.md` to match every completed note.
+   - If any ticker clears BUY, write `~/vault/finance/notes/proposals/YYYY-MM-DD.md`.
+   - Commit only the files created/edited in `~/vault`, push, and `rsync`
+     `~/vault/finance/notes/` to `y540-ubuntu:vault-finance-notes/`.
 
 ---
 
@@ -385,7 +427,7 @@ Every name you form a real, actionable view on keeps a `~/vault/finance/notes/co
    - If still a flat file: `mkdir -p ~/vault/finance/notes/companies/{TICKER}` and move `~/vault/finance/notes/companies/{TICKER}.md` to `~/vault/finance/notes/companies/{TICKER}/thesis.md`.
    - **MANDATORY AUTOMATIC ARCHIVE:** Create `~/vault/finance/notes/companies/{TICKER}/snapshots/` if it does not already exist.
    - Extract the prior analysis date from the existing thesis header (`Analysis Date:\s*(\d{4}-\d{2}-\d{2})`). If no date header exists, use the date of the last git commit touching that file.
-   - Copy the existing thesis verbatim to `~/vault/finance/notes/companies/{TICKER}/snapshots/{PRIOR_DATE}.md`.
+   - Copy the existing thesis verbatim to `~/vault/finance/notes/companies/{TICKER}/snapshots/{PRIOR_DATE}.md`. If `snapshots/{PRIOR_DATE}.md` already exists (or when comparing multiple models/passes on the same date), append the prior model or pass slug (`snapshots/{PRIOR_DATE}_{prior_model}.md`) so same-day runs never overwrite each other.
    - *Why this is mandatory:* Overwriting files destroys the exact prompt, agent signature, and model predictions of past analyses. Git alone is insufficient because querying past predictions across 100+ tickers requires complex git log scraping. Storing immutable markdown snapshots in `snapshots/` gives automated calibration scripts and future agent retros direct, frictionless access to past research to diagnose biases and measure model accuracy over time.
 3. **Append a reconciliation entry to `history.md`** using this shape:
 
