@@ -17,20 +17,26 @@ import sys
 import time
 from pathlib import Path
 from typing import List
+from urllib.parse import urlparse
 
 REPO_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(REPO_ROOT / 'src'))
 
 from invest.config.logging_config import setup_logging
+from invest.data.db import get_db_url
 
 
-def ensure_db_tunnel(host: str = 'localhost', port: int = 5433, ssh_alias: str = 'y540-ubuntu') -> None:
-    """Open SSH tunnel to y540 Postgres if port 5433 is not already reachable.
+def ensure_db_tunnel(ssh_alias: str = 'y540-ubuntu') -> None:
+    """Ensure the configured Postgres host:port from DB_URL is reachable.
 
-    The Mac connects to the production Postgres via an SSH tunnel; without it,
-    every model script crashes with "Connection refused". Idempotent: no-op if
-    the port is already up (existing tunnel or running locally).
+    On y540 itself DB_URL points directly to localhost:5432 (no tunnel needed).
+    On the Mac DB_URL points to localhost:5433; if not already listening, open
+    the SSH tunnel to y540. Idempotent: no-op when already reachable.
     """
+    parsed = urlparse(get_db_url())
+    host = parsed.hostname or 'localhost'
+    port = parsed.port or 5432
+
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(2)
         try:
@@ -38,6 +44,10 @@ def ensure_db_tunnel(host: str = 'localhost', port: int = 5433, ssh_alias: str =
             return
         except (socket.timeout, ConnectionRefusedError, OSError):
             pass
+
+    if host not in ('localhost', '127.0.0.1') or port == 5432:
+        print(f'   Postgres not reachable at {host}:{port}', file=sys.stderr)
+        sys.exit(1)
 
     print(f'==> Opening SSH tunnel to {ssh_alias} on localhost:{port}')
     result = subprocess.run(
