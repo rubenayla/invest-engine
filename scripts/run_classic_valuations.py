@@ -9,6 +9,7 @@ This script:
 - Saves predictions to valuation_results table
 """
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -237,7 +238,13 @@ def run_valuation(registry: ModelRegistry, registry_name: str, ticker: str, stoc
 
 
 def main():
-    """Run classic valuations on all stocks in database."""
+    """Run classic valuations on all stocks (or specific tickers) in database."""
+    parser = argparse.ArgumentParser(description='Run classic valuation models on stocks in database.')
+    parser.add_argument(
+        '--tickers', nargs='+', default=None,
+        help='Optional list of tickers to evaluate (default: all tickers in current_stock_data)',
+    )
+    args = parser.parse_args()
 
     print('🚀 Running Classic Valuation Models')
     print('=' * 60)
@@ -253,11 +260,15 @@ def main():
     registry = ModelRegistry()
     conn = get_connection()
     try:
-        query = 'SELECT DISTINCT ticker FROM current_stock_data WHERE current_price IS NOT NULL'
-        cursor = conn.cursor()
-        cursor.execute(query)
-        tickers = [row[0] for row in cursor.fetchall()]
-        print(f'   Found {len(tickers)} tickers with price data')
+        if args.tickers:
+            tickers = [t.strip().upper() for t in args.tickers if t.strip()]
+            print(f'   Targeting {len(tickers)} specified ticker(s): {", ".join(tickers)}')
+        else:
+            query = 'SELECT DISTINCT ticker FROM current_stock_data WHERE current_price IS NOT NULL'
+            cursor = conn.cursor()
+            cursor.execute(query)
+            tickers = [row[0] for row in cursor.fetchall()]
+            print(f'   Found {len(tickers)} tickers with price data')
 
         # Statistics
         stats = {db_name: {'success': 0, 'unsuitable': 0, 'error': 0, 'cache_miss': 0} for _, db_name in MODELS_TO_RUN}

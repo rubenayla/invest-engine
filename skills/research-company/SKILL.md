@@ -31,7 +31,14 @@ window quota (e.g. `/research 50%`, "research stocks until 50% tokens", "spend ~
 quota on stocks"), act as the **coordinator** and run a bounded, wave-based fan-out via
 `run_workflow` (1 `flash` agent per stock) instead of launching a giant unpaced batch:
 
-1. **Candidate selection (zero LLM tokens):**
+1. **Universe freshness guard & candidate selection (zero LLM tokens, coordinator only):**
+   - Check `SELECT MAX(timestamp) FROM valuation_results WHERE model_name != 'llm_deep_analysis';`.
+     If the latest non-LLM model run is **> 7 days old**, kick off a background refresh on Y540
+     (fire-and-forget, `flock`-guarded so overlapping runs exit cleanly) and note it in the
+     final summary — never block waiting for it:
+     ```bash
+     ssh -o ConnectTimeout=5 y540-ubuntu "nohup /home/rubenayla/invest_cron.sh lite >/dev/null 2>&1 &"
+     ```
    - Prioritize unresearched names from `~/vault/finance/notes/portfolio/watchlist.md`
      (`## Next to research`), then top ML + classic valuation agreement candidates from
      PostgreSQL `valuation_results` (excluding penny stocks `< $10` and any ticker with
@@ -68,9 +75,9 @@ quota on stocks"), act as the **coordinator** and run a bounded, wave-based fan-
 
 ---
 
-## STEP 1: Refresh Stock Data
+## STEP 1: Refresh Stock Data & Target Valuations
 
-**Before starting research, update the stock's price and fundamental data in the database.**
+**Before starting research, update the target stock's price, fundamentals, and classic valuation models in the database** so STEP 7 reads fresh numbers for `{TICKER}`:
 
 ```bash
 uv run python -c "
@@ -85,9 +92,12 @@ if data and data.get('info', {}).get('currentPrice'):
 else:
     print('Warning: could not fetch data, proceeding with existing DB data')
 "
+uv run python scripts/run_classic_valuations.py --tickers {TICKER}
 ```
 
-If this fails (SSL error, rate limit), proceed anyway — the analysis can use existing DB data + live yfinance queries in STEP 8.
+If either command fails (SSL error, rate limit, DB tunnel down), proceed anyway — the analysis can use existing DB data + live yfinance queries in STEP 8.
+
+**Universe staleness guard (standalone runs only — skip inside parallel batch workers):** If `SELECT MAX(timestamp) FROM valuation_results WHERE model_name != 'llm_deep_analysis'` is **> 7 days old**, fire-and-forget `ssh -o ConnectTimeout=5 y540-ubuntu "nohup /home/rubenayla/invest_cron.sh lite >/dev/null 2>&1 &"` so Y540 refreshes the rest of the universe in the background without blocking this run.
 
 ---
 
