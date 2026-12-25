@@ -28,6 +28,7 @@ from .config.logging_config import (
     log_data_fetch,
     log_error_with_context,
 )
+from .data.statement_labels import CAPEX_ROWS, OPERATING_CASH_FLOW_ROWS, find_row
 from .error_handling import create_error_context, handle_valuation_error
 from .exceptions import InsufficientDataError, ModelNotSuitableError
 
@@ -158,9 +159,10 @@ def calculate_dcf(
                     if "Free Cash Flow" in cf_df.index:
                         norm_fcf = cf_df.loc["Free Cash Flow"].mean()
                     else:
+                        # Yahoo reports capital spending as a negative number
                         norm_fcf = (
-                            cf_df.loc["Total Cash From Operating Activities"]
-                            - cf_df.loc["Capital Expenditures"]
+                            cf_df.loc[find_row(cf_df, OPERATING_CASH_FLOW_ROWS)]
+                            - cf_df.loc[find_row(cf_df, CAPEX_ROWS)].abs()
                         ).mean()
                 else:
                     # If cashflow data is unavailable, fallback to provided fcf.

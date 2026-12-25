@@ -12,6 +12,7 @@ All inherit from the base ValuationModel class for consistency.
 from typing import Any, Dict, List, Optional
 
 from ..config.constants import VALUATION_DEFAULTS
+from ..data.statement_labels import CAPEX_ROWS, OPERATING_CASH_FLOW_ROWS, find_row
 from ..exceptions import InsufficientDataError, ModelNotSuitableError
 from .base import ValuationModel, ValuationResult
 
@@ -154,13 +155,11 @@ class DCFModel(ValuationModel):
             return None
 
         # Try to get operating cash flow and capex
-        operating_cf = self._get_most_recent_value(
-            cashflow.loc['Total Cash From Operating Activities'] if 'Total Cash From Operating Activities' in cashflow.index else None
-        )
+        ocf_row = find_row(cashflow, OPERATING_CASH_FLOW_ROWS)
+        operating_cf = self._get_most_recent_value(cashflow.loc[ocf_row] if ocf_row else None)
 
-        capex = self._get_most_recent_value(
-            cashflow.loc['Capital Expenditures'] if 'Capital Expenditures' in cashflow.index else None
-        )
+        capex_row = find_row(cashflow, CAPEX_ROWS)
+        capex = self._get_most_recent_value(cashflow.loc[capex_row] if capex_row else None)
 
         if operating_cf is not None and capex is not None:
             # CapEx is typically negative, so we add it (which subtracts the absolute value)

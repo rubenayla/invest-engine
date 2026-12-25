@@ -216,3 +216,9 @@ PostgreSQL JSONB does not keep key order, so stored statements came back oldest 
 Fair values were also in USD while prices were in the trading currency: all 31 yen and 22 London listings showed upside below -90%. For ADRs, `trailingEps` and `bookValue` were converted although yfinance already gives them in the trading currency. `express_in_price_currency` corrects both when the data is loaded, so stored rows keep their units. Classic-model rows saved before this fix are unreliable until re-run.
 
 Still open: ADRs whose Yahoo per-share figures refer to ordinary shares (for example TSM revenue per share) remain wrong in `simple_ratios`.
+
+## 2026-12-26 — Models looked for cash-flow labels Yahoo no longer uses
+
+Yahoo's rows are now "Capital Expenditure" and "Operating Cash Flow", but several models only looked for "Capital Expenditures" and "Total Cash From Operating Activities". `growth_dcf` therefore skipped its historical spending estimate and overstated fair values: in a 50-stock sample, 11 of the 23 stocks it valued fell after the fix, by 1% to 45%. The registry and ensemble selectors never saw positive cash flow, so they never picked a DCF model. `dcf`, `dcf_enhanced` and `multi_stage_dcf` values did not change, because they already fell back to Yahoo's free cash flow or used the current labels.
+
+`standard_dcf` and `dividend_aware_dcf` also added capital spending back instead of subtracting it when Yahoo gave no free cash flow row, because Yahoo reports the spending as a negative number. Labels now live in `src/invest/data/statement_labels.py`. `growth_dcf` rows saved before this fix may be too high.

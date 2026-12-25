@@ -8,6 +8,7 @@ making it easy to discover, instantiate, and manage different valuation approach
 import logging
 from typing import Any, Dict, List, Optional
 
+from ..data.statement_labels import CAPEX_ROWS, OPERATING_CASH_FLOW_ROWS, find_row
 from .base import ValuationModel, ValuationResult
 from .dcf_model import DCFModel, EnhancedDCFModel, MultiStageDCFModel
 from .ensemble_model import EnsembleModel
@@ -418,9 +419,9 @@ class ModelRegistry:
                 return False
 
             # Look for operating cash flow
-            if 'Total Cash From Operating Activities' in cashflow.index:
-                ocf = cashflow.loc['Total Cash From Operating Activities'].iloc[0] if len(cashflow.columns) > 0 else None
-                return ocf is not None and ocf > 0
+            ocf_row = find_row(cashflow, OPERATING_CASH_FLOW_ROWS)
+            if ocf_row is not None:
+                return cashflow.loc[ocf_row].iloc[0] > 0
 
             return False
         except Exception:
@@ -450,8 +451,9 @@ class ModelRegistry:
                         (name for name in ('Total Revenue', 'Operating Revenue', 'Revenue') if name in financials.index),
                         None,
                     )
-                    if 'Capital Expenditures' in cashflow.index and rev_row is not None:
-                        capex = abs(cashflow.loc['Capital Expenditures'].iloc[0])
+                    capex_row = find_row(cashflow, CAPEX_ROWS)
+                    if capex_row is not None and rev_row is not None:
+                        capex = abs(cashflow.loc[capex_row].iloc[0])
                         revenue = financials.loc[rev_row].iloc[0]
                         if revenue > 0:
                             capex_intensity = capex / revenue

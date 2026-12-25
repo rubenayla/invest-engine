@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from ..config.constants import VALUATION_DEFAULTS
+from ..data.statement_labels import CAPEX_ROWS, find_row
 from ..exceptions import InsufficientDataError, ModelNotSuitableError
 from .base import ValuationResult
 from .dcf_model import DCFModel
@@ -235,9 +236,7 @@ class GrowthAdjustedDCFModel(DCFModel):
             return 0
 
         # Try different possible field names for CapEx
-        capex_fields = ['Capital Expenditure', 'Capital Expenditures', 'Purchase Of PPE', 'Net PPE Purchase And Sale']
-
-        for field in capex_fields:
+        for field in CAPEX_ROWS:
             if field in cashflow.index:
                 capex = self._get_most_recent_value(cashflow.loc[field])
                 if capex is not None:
@@ -324,10 +323,11 @@ class GrowthAdjustedDCFModel(DCFModel):
                 (name for name in ('Total Revenue', 'Operating Revenue', 'Revenue') if name in income.index),
                 None,
             )
-            if 'Capital Expenditures' not in cashflow.index or rev_row is None:
+            capex_row = find_row(cashflow, CAPEX_ROWS)
+            if capex_row is None or rev_row is None:
                 return None
 
-            capex_series = cashflow.loc['Capital Expenditures'].dropna()
+            capex_series = cashflow.loc[capex_row].dropna()
             revenue_series = income.loc[rev_row].dropna()
 
             if len(capex_series) < 3 or len(revenue_series) < 3:

@@ -26,6 +26,7 @@ from .config.logging_config import (
     log_error_with_context,
     log_valuation_result,
 )
+from .data.statement_labels import CAPEX_ROWS, OPERATING_CASH_FLOW_ROWS, find_row
 from .error_handling import create_error_context, handle_valuation_error
 from .exceptions import InsufficientDataError, ModelNotSuitableError
 
@@ -293,9 +294,10 @@ def _calculate_normalized_fcf(stock, fcf: float, use_normalized: bool, verbose: 
             if "Free Cash Flow" in cf_df.index:
                 normalized = cf_df.loc["Free Cash Flow"].mean()
             else:
-                operating_cf = cf_df.loc["Total Cash From Operating Activities"]
-                capex = cf_df.loc["Capital Expenditures"]
-                normalized = (operating_cf - capex).mean()
+                operating_cf = cf_df.loc[find_row(cf_df, OPERATING_CASH_FLOW_ROWS)]
+                capex = cf_df.loc[find_row(cf_df, CAPEX_ROWS)]
+                # Yahoo reports capital spending as a negative number
+                normalized = (operating_cf - capex.abs()).mean()
 
             if not np.isnan(normalized) and normalized != 0:
                 if verbose:
