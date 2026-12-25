@@ -283,7 +283,11 @@ class ValuationModel(ABC):
             return default
 
     def _get_most_recent_value(self, series, default=None):
-        """Get the most recent non-null value from a pandas series."""
+        """Get the most recent non-null value from a pandas series.
+
+        Statement columns must be newest first. yfinance supplies them that way
+        and ``StockDataReader`` restores that order for database rows.
+        """
         if series is None or series.empty:
             return default
 

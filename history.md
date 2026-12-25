@@ -208,3 +208,11 @@ At 11:36 CEST on y540, the 02:30 politician fetch completed with exit 0: 5 docum
 ## 2026-11-02 — Scheduled-job monitor blocked by y540 transport
 
 At 12:54 CET, the configured `y540-ubuntu` SSH route failed before any remote command ran with `websocket: bad handshake`. The public site returned HTTP 530 for both GET and POST, so the three cron logs and exit statuses, backup freshness, PostgreSQL row growth, and `invest-dashboard` and `cloudflared` service states were unverified. The required notification was sent with the SSH, log, database, service, and curl checks to rerun after y540 and Cloudflare connectivity recover.
+
+## 2026-12-25 — Classic models used the oldest fiscal year and mixed currencies
+
+PostgreSQL JSONB does not keep key order, so stored statements came back oldest year first, while the models (and live yfinance data) assume newest first. `dcf`, `dcf_enhanced`, `multi_stage_dcf`, `growth_dcf`, `rim` and the cash-flow part of `simple_ratios` therefore valued companies on figures from about 2022. `StockDataReader` now restores newest-first order. The revenue growth rate had the opposite assumption, so it was inverted for live data; it now uses the same order.
+
+Fair values were also in USD while prices were in the trading currency: all 31 yen and 22 London listings showed upside below -90%. For ADRs, `trailingEps` and `bookValue` were converted although yfinance already gives them in the trading currency. `express_in_price_currency` corrects both when the data is loaded, so stored rows keep their units. Classic-model rows saved before this fix are unreliable until re-run.
+
+Still open: ADRs whose Yahoo per-share figures refer to ordinary shares (for example TSM revenue per share) remain wrong in `simple_ratios`.

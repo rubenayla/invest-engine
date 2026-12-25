@@ -20,6 +20,9 @@ import pandas as pd
 # Add project root to path
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root / 'src'))
+sys.path.insert(0, str(project_root / 'scripts'))
+
+from currency_converter import express_in_price_currency, get_rate
 
 from invest.data.db import get_connection
 from invest.data.stock_data_reader import StockDataReader
@@ -161,6 +164,16 @@ def load_stock_data(ticker: str, reader: StockDataReader) -> Optional[dict]:
             stock_data['income'] = df
         except Exception as e:
             print(f'Warning: Could not convert income for {ticker}: {e}')
+
+    # Copy first: the reader's dict must keep its stored units
+    stock_data['info'] = dict(stock_data['info'])
+    statements = {k: stock_data[k] for k in ('cashflow', 'balance_sheet', 'income') if k in stock_data}
+    express_in_price_currency(
+        stock_data['info'], statements,
+        rate_used=(cache_data.get('financials') or {}).get('_exchange_rate_used'),
+        rate_to_usd=get_rate,
+    )
+    stock_data.update(statements)
 
     return stock_data
 

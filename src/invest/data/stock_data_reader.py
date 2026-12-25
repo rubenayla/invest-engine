@@ -26,6 +26,35 @@ class StockDataReader:
     def _conn(self, dict_cursor=False):
         return get_connection(dict_cursor=dict_cursor)
 
+    @staticmethod
+    def _newest_first(records: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        """Order each statement row's dates newest first, as yfinance does.
+
+        PostgreSQL JSONB does not keep key order: ISO dates come back oldest
+        first. Every consumer treats the first date as the latest, so the order
+        is restored here, at the only place statements leave the database.
+        """
+        if not isinstance(records, list):
+            return []
+        ordered = []
+        for record in records:
+            dates = sorted((key for key in record if key != 'index'), reverse=True)
+            ordered.append({
+                **({'index': record['index']} if 'index' in record else {}),
+                **{date: record[date] for date in dates},
+            })
+        return ordered
+
+    @staticmethod
+    def _latest_value(records: List[Dict[str, Any]], metric: str) -> Optional[float]:
+        """Return the newest non-missing value of ``metric`` from newest-first rows."""
+        for record in records:
+            if record.get('index') == metric:
+                for key, value in record.items():
+                    if key != 'index' and value is not None and value == value:
+                        return value
+        return None
+
     def get_stock_data(self, ticker: str, conn=None) -> Optional[Dict[str, Any]]:
         """Get stock data for a single ticker.
 
@@ -50,24 +79,12 @@ class StockDataReader:
             return None
 
         # JSONB columns come back as Python objects (no json.loads needed)
-        cashflow_data = row['cashflow_json'] if row['cashflow_json'] else []
-        balance_sheet_data = row['balance_sheet_json'] if row['balance_sheet_json'] else []
-        income_data = row['income_json'] if row['income_json'] else []
+        cashflow_data = self._newest_first(row['cashflow_json'])
+        balance_sheet_data = self._newest_first(row['balance_sheet_json'])
+        income_data = self._newest_first(row['income_json'])
 
-        # Extract most recent cash flow values for valuation models
-        free_cashflow = None
-        operating_cashflow = None
-        if cashflow_data and isinstance(cashflow_data, list):
-            for item in cashflow_data:
-                if isinstance(item, dict) and 'index' in item:
-                    dates = [k for k in item.keys() if k != 'index']
-                    if dates:
-                        recent_date = dates[0]
-                        value = item.get(recent_date)
-                        if item['index'] == 'Free Cash Flow' and value and not (isinstance(value, float) and value != value):
-                            free_cashflow = value
-                        elif item['index'] == 'Operating Cash Flow' and value and not (isinstance(value, float) and value != value):
-                            operating_cashflow = value
+        free_cashflow = self._latest_value(cashflow_data, 'Free Cash Flow')
+        operating_cashflow = self._latest_value(cashflow_data, 'Operating Cash Flow')
 
         data = {
             'ticker': row['ticker'],

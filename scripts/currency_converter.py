@@ -8,6 +8,8 @@ Handles detection and conversion of foreign currency financials to USD.
 import logging
 from typing import Dict, Optional
 
+import pandas as pd
+
 logger = logging.getLogger(__name__)
 
 
@@ -100,6 +102,60 @@ def convert_to_usd(value: float, from_currency: str) -> float:
         return value
 
     return value * get_rate(from_currency)
+
+
+# Exchanges that quote prices in a hundredth of the main currency unit
+_MINOR_UNITS = {'GBp': ('GBP', 100), 'GBX': ('GBP', 100), 'ZAc': ('ZAR', 100), 'ILA': ('ILS', 100)}
+
+
+def express_in_price_currency(info: Dict, statements: Dict, rate_used: Optional[float], rate_to_usd=get_rate) -> None:
+    """
+    Re-express stored fundamentals in the currency of the share price, in place.
+
+    Stored statements, revenue per share and totals are in USD, but the price is
+    in the trading currency, so a fair value built from them is not comparable
+    with the price of a stock listed outside the US.
+
+    ``trailingEps`` and ``bookValue`` differ: yfinance already gives them in the
+    trading currency, and the fetcher then multiplied them by the rate of the
+    *reporting* currency. That multiplication is undone here.
+
+    Parameters
+    ----------
+    info : Dict
+        Stock info with ``currency``, ``financialCurrency`` and stored metrics
+    statements : Dict
+        Statement name to DataFrame, values in USD
+    rate_used : Optional[float]
+        Reporting-currency rate to USD applied at fetch time (None if it was USD)
+    rate_to_usd : callable
+        Returns USD per one unit of a currency
+    """
+    price_currency = info.get('currency') or 'USD'
+    main_currency, units = _MINOR_UNITS.get(price_currency, (price_currency, 1))
+
+    if main_currency == 'USD':
+        from_usd = 1.0
+    elif rate_used and main_currency == info.get('financialCurrency'):
+        from_usd = 1 / rate_used  # exactly undoes the fetch-time conversion
+    else:
+        from_usd = 1 / rate_to_usd(main_currency)
+
+    usd_factor = from_usd * units
+    per_share_factor = units / (rate_used or 1.0)
+
+    for fields, factor in (
+        (('totalRevenue', 'totalCash', 'totalDebt', 'revenuePerShare', 'freeCashflow', 'operatingCashflow'), usd_factor),
+        (('trailingEps', 'bookValue'), per_share_factor),
+    ):
+        for field in fields:
+            if info.get(field):
+                info[field] = float(info[field]) * factor
+
+    if usd_factor != 1.0:
+        for name, frame in statements.items():
+            # Share counts and tax rates scale too, but no classic model reads them
+            statements[name] = frame.apply(pd.to_numeric, errors='coerce') * usd_factor
 
 
 def detect_currency_mismatch(info: Dict, financials: Dict) -> tuple[bool, Optional[str]]:

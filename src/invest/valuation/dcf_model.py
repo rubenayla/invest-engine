@@ -221,9 +221,9 @@ class DCFModel(ValuationModel):
         revenue = income.loc['Total Revenue'].dropna()
         if len(revenue) < min_years:
             return None
-        # Income statement columns are sorted chronologically (oldest first)
-        oldest = float(revenue.iloc[0])
-        latest = float(revenue.iloc[-1])
+        # Statement columns are newest first (see ValuationModel._get_most_recent_value)
+        latest = float(revenue.iloc[0])
+        oldest = float(revenue.iloc[-1])
         if oldest <= 0 or latest <= 0:
             return None
         n_years = len(revenue) - 1
