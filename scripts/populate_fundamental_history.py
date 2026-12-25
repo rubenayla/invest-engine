@@ -302,7 +302,9 @@ class HistoricalSnapshotFetcher:
             # From financials (income statement)
             if financials is not None and snapshot_date in financials.columns:
                 fin = financials[snapshot_date]
-                snapshot['total_revenue'] = self._safe_float(fin.get('Total Revenue'))
+                snapshot['total_revenue'] = self._safe_float(
+                    fin.get('Total Revenue') or fin.get('Operating Revenue') or fin.get('Revenue')
+                )
                 snapshot['operating_income'] = self._safe_float(fin.get('Operating Income'))
                 snapshot['net_income'] = self._safe_float(fin.get('Net Income'))
                 snapshot['ebitda'] = self._safe_float(fin.get('EBITDA'))

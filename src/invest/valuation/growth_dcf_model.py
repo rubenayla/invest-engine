@@ -294,7 +294,7 @@ class GrowthAdjustedDCFModel(DCFModel):
         if income is None or income.empty:
             return None
 
-        revenue_fields = ['Total Revenue', 'Revenue']
+        revenue_fields = ['Total Revenue', 'Operating Revenue', 'Revenue']
 
         for field in revenue_fields:
             if field in income.index:
@@ -320,11 +320,15 @@ class GrowthAdjustedDCFModel(DCFModel):
 
         try:
             # Get historical CapEx and revenue
-            if 'Capital Expenditures' not in cashflow.index or 'Total Revenue' not in income.index:
+            rev_row = next(
+                (name for name in ('Total Revenue', 'Operating Revenue', 'Revenue') if name in income.index),
+                None,
+            )
+            if 'Capital Expenditures' not in cashflow.index or rev_row is None:
                 return None
 
             capex_series = cashflow.loc['Capital Expenditures'].dropna()
-            revenue_series = income.loc['Total Revenue'].dropna()
+            revenue_series = income.loc[rev_row].dropna()
 
             if len(capex_series) < 3 or len(revenue_series) < 3:
                 return None

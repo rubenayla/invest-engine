@@ -324,9 +324,13 @@ class EnsembleModel(ValuationModel):
             # Check 1: High CapEx intensity (>3% of revenue)
             if cashflow is not None and not cashflow.empty and financials is not None and not financials.empty:
                 try:
-                    if 'Capital Expenditures' in cashflow.index and 'Total Revenue' in financials.index:
+                    rev_row = next(
+                        (name for name in ('Total Revenue', 'Operating Revenue', 'Revenue') if name in financials.index),
+                        None,
+                    )
+                    if 'Capital Expenditures' in cashflow.index and rev_row is not None:
                         capex = abs(cashflow.loc['Capital Expenditures'].iloc[0])
-                        revenue = financials.loc['Total Revenue'].iloc[0]
+                        revenue = financials.loc[rev_row].iloc[0]
                         if revenue > 0:
                             capex_intensity = capex / revenue
                             if capex_intensity > 0.03:  # >3% CapEx/Revenue

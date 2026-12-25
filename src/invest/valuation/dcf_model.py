@@ -216,9 +216,13 @@ class DCFModel(ValuationModel):
         income = data.get('income')
         if income is None or getattr(income, 'empty', True):
             return None
-        if 'Total Revenue' not in income.index:
+        rev_row = next(
+            (name for name in ('Total Revenue', 'Operating Revenue', 'Revenue') if name in income.index),
+            None,
+        )
+        if rev_row is None:
             return None
-        revenue = income.loc['Total Revenue'].dropna()
+        revenue = income.loc[rev_row].dropna()
         if len(revenue) < min_years:
             return None
         # Statement columns are newest first (see ValuationModel._get_most_recent_value)

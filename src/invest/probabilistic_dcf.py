@@ -234,8 +234,13 @@ def _extract_base_metrics(info: Dict, financials, cashflow, ticker: str) -> Dict
 
     # Revenue and profitability
     revenue = info.get('totalRevenue')
-    if not revenue and not financials.empty and 'Total Revenue' in financials.index:
-        revenue = financials.loc['Total Revenue'].iloc[0]
+    if not revenue and not financials.empty:
+        rev_row = next(
+            (name for name in ('Total Revenue', 'Operating Revenue', 'Revenue') if name in financials.index),
+            None,
+        )
+        if rev_row is not None:
+            revenue = financials.loc[rev_row].iloc[0]
 
     # Margins
     profit_margin = info.get('profitMargins', 0.1)  # Default 10%
