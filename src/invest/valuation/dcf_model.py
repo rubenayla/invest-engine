@@ -11,6 +11,8 @@ All inherit from the base ValuationModel class for consistency.
 
 from typing import Any, Dict, List, Optional
 
+import pandas as pd
+
 from ..config.constants import VALUATION_DEFAULTS
 from ..data.statement_labels import CAPEX_ROWS, OPERATING_CASH_FLOW_ROWS, find_row
 from ..exceptions import InsufficientDataError, ModelNotSuitableError
@@ -154,23 +156,22 @@ class DCFModel(ValuationModel):
         if cashflow is None or cashflow.empty:
             return None
 
-        # Try to get operating cash flow and capex
-        ocf_row = find_row(cashflow, OPERATING_CASH_FLOW_ROWS)
-        operating_cf = self._get_most_recent_value(cashflow.loc[ocf_row] if ocf_row else None)
-
-        capex_row = find_row(cashflow, CAPEX_ROWS)
-        capex = self._get_most_recent_value(cashflow.loc[capex_row] if capex_row else None)
-
-        if operating_cf is not None and capex is not None:
-            # CapEx is typically negative, so we add it (which subtracts the absolute value)
-            return operating_cf + capex
-
-        # Fallback to free cash flow if available
+        # Yahoo's own figure is consistent within one year, so it comes first
         fcf = self._get_most_recent_value(
             cashflow.loc['Free Cash Flow'] if 'Free Cash Flow' in cashflow.index else None
         )
+        if fcf is not None:
+            return fcf
 
-        return fcf
+        # Otherwise derive it from the latest year that reports both items
+        ocf_row = find_row(cashflow, OPERATING_CASH_FLOW_ROWS)
+        capex_row = find_row(cashflow, CAPEX_ROWS)
+        if ocf_row is None or capex_row is None:
+            return None
+        # Yahoo reports capital spending as a negative number
+        operating_cf = pd.to_numeric(cashflow.loc[ocf_row], errors='coerce')
+        capex = pd.to_numeric(cashflow.loc[capex_row], errors='coerce').abs()
+        return self._get_most_recent_value(operating_cf - capex)
 
     def _estimate_wacc(self, data: Dict[str, Any]) -> float:
         """Estimate Weighted Average Cost of Capital."""

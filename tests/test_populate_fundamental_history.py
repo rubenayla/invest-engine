@@ -8,6 +8,7 @@ These tests ensure:
 4. The enrichment pipeline doesn't silently drop data
 """
 
+import os
 import sqlite3
 import sys
 import tempfile
@@ -17,7 +18,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 
-# Requires a live Postgres at localhost:5432 — skipped under CI's `-m "not slow"`.
+# Needs a disposable Postgres in TEST_DB_URL — skipped under CI's `-m "not slow"`.
 pytestmark = pytest.mark.slow
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
@@ -31,6 +32,8 @@ from populate_fundamental_history import HistoricalSnapshotFetcher
 @pytest.fixture
 def db_path(tmp_path):
     """Create a temporary DB with the required schema."""
+    if not os.environ.get('TEST_DB_URL'):
+        pytest.skip('HistoricalSnapshotFetcher writes to PostgreSQL: set TEST_DB_URL to a disposable database')
     db = tmp_path / "test.db"
     conn = sqlite3.connect(str(db))
     conn.execute("""

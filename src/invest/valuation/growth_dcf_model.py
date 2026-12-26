@@ -14,6 +14,7 @@ Key Innovation:
 from typing import Any, Dict, Optional
 
 import numpy as np
+import pandas as pd
 
 from ..config.constants import VALUATION_DEFAULTS
 from ..data.statement_labels import CAPEX_ROWS, find_row
@@ -327,21 +328,14 @@ class GrowthAdjustedDCFModel(DCFModel):
             if capex_row is None or rev_row is None:
                 return None
 
-            capex_series = cashflow.loc[capex_row].dropna()
-            revenue_series = income.loc[rev_row].dropna()
+            capex_series = pd.to_numeric(cashflow.loc[capex_row], errors='coerce').abs()
+            revenue_series = pd.to_numeric(income.loc[rev_row], errors='coerce').dropna()
 
-            if len(capex_series) < 3 or len(revenue_series) < 3:
+            # CapEx/revenue ratio per fiscal year; years missing either figure drop out
+            ratios = (capex_series / revenue_series[revenue_series > 0]).dropna()
+            if len(ratios) < 3:
                 return None
-
-            # Calculate CapEx/Revenue ratios
-            capex_ratios = []
-            for i in range(min(len(capex_series), len(revenue_series), 5)):  # Last 5 years max
-                if revenue_series.iloc[i] > 0:
-                    ratio = abs(capex_series.iloc[i]) / revenue_series.iloc[i]
-                    capex_ratios.append(ratio)
-
-            if not capex_ratios:
-                return None
+            capex_ratios = ratios.sort_index(ascending=False).head(5).tolist()  # Last 5 years max
 
             # Use 25th percentile as proxy for maintenance (companies cut growth first)
             min_ratio = np.percentile(capex_ratios, 25)

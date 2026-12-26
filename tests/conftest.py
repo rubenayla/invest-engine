@@ -1,6 +1,7 @@
 """
 Pytest configuration and shared fixtures for the investment analysis testing suite.
 """
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -11,6 +12,11 @@ import yaml
 
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+
+# Tests insert, overwrite and delete rows, so they must never reach the database
+# configured in ~/.invest_db_url or DB_URL. Point TEST_DB_URL at a disposable
+# database to run the tests that need one; otherwise every connection is refused.
+os.environ['DB_URL'] = os.environ.get('TEST_DB_URL') or 'postgresql://tests@127.0.0.1:1/no_live_database'
 
 
 def pytest_collection_modifyitems(config, items):

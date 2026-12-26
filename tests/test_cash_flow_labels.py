@@ -66,6 +66,24 @@ def test_older_dcf_functions_subtract_capex(labels, monkeypatch):
     assert derived['fair_value_per_share'] == pytest.approx(direct['fair_value_per_share'])
 
 
+def test_basic_dcf_does_not_mix_fiscal_years():
+    data = _data(CURRENT, capex=(None, -80.0, -60.0))
+    assert DCFModel()._get_free_cash_flow(data) == pytest.approx(170.0)  # 2024: 250 less 80
+
+    data['cashflow'].loc['Free Cash Flow'] = [300.0, 170.0, 140.0]
+    assert DCFModel()._get_free_cash_flow(data) == pytest.approx(300.0)
+
+
+def test_growth_dcf_pairs_capex_with_the_same_years_revenue():
+    years = pd.to_datetime(['2025-12-31', '2024-12-31', '2023-12-31', '2022-12-31'])
+    data = {
+        'cashflow': pd.DataFrame([[None, -80.0, -40.0, -20.0]], index=['Capital Expenditure'], columns=years),
+        'income': pd.DataFrame([[1600.0, 800.0, 400.0, 200.0]], index=['Total Revenue'], columns=years),
+    }
+    # Spending is 10% of revenue in every year that reports it.
+    assert GrowthAdjustedDCFModel()._estimate_historical_minimum_capex(data) == pytest.approx(160.0)
+
+
 def test_find_row_skips_empty_rows():
     statement = _statement({'Capital Expenditure': [None] * 3, 'Purchase Of PPE': [-5.0, -4.0, -3.0]})
     assert find_row(statement, CAPEX_ROWS) == 'Purchase Of PPE'
