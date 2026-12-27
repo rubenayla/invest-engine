@@ -153,6 +153,10 @@ def _parse_schedule_xml(
             best = {"holder_name": name, "percent_of_class": pct, "shares_held": shares}
     if best is None:
         return []
+    # EDGAR accepts nonsense filings, e.g. one share claimed as 10% of a large company.
+    if (best["percent_of_class"] or 0) >= 5 and 0 < (best["shares_held"] or 0) < 100:
+        logger.warning("Ignoring implausible 13D/G for %s acc=%s", ticker, accession)
+        return []
 
     purpose = _xml_text_any(root, [".//item4/transactionPurpose"]) or ""
     return [{

@@ -150,6 +150,11 @@ def test_schedule_13d_group_is_one_stake():
     assert stakes[0]['purpose_text'] == 'Seek board seats.'
 
 
+def test_one_share_claimed_as_a_large_stake_is_ignored():
+    junk = SCHEDULE_13D.replace('400.00', '1.00')
+    assert parse_13d_xml(junk, 'ACME', '42', '2026-01-05', 'a', 'SCHEDULE 13D') == []
+
+
 def test_schedule_13g_is_passive_and_other_issuers_are_ignored():
     stakes = parse_13d_xml(SCHEDULE_13G, 'ACME', '0000000042', '2026-01-05', 'a', 'SCHEDULE 13G')
     assert (stakes[0]['percent_of_class'], stakes[0]['is_activist']) == (7.1, 0)
