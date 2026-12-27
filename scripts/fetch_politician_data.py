@@ -31,6 +31,7 @@ from invest.data.politician_db import (
 )
 from invest.data.politician_fetcher import (
     PtrIndexEntry,
+    ScannedPtrError,
     TokenBucketRateLimiter,
     fetch_and_parse_ptr_pdf,
     fetch_ptr_index,
@@ -46,7 +47,6 @@ def process_doc(
     """Fetch + parse one PTR PDF, insert rows, log it. Returns summary."""
     conn = get_connection()
     try:
-        ensure_schema(conn)
         trades = fetch_and_parse_ptr_pdf(entry, rate_limiter)
         inserted = 0
         if trades:
@@ -56,9 +56,16 @@ def process_doc(
             entry.year, len(trades), status='ok',
         )
         return {'doc_id': entry.doc_id, 'trades': len(trades), 'inserted': inserted}
+    except ScannedPtrError:
+        log_doc(
+            conn, entry.doc_id, entry.politician_name, 'House',
+            entry.year, 0, status='scanned: no text to parse',
+        )
+        return {'doc_id': entry.doc_id, 'trades': 0, 'inserted': 0, 'scanned': True}
     except Exception as exc:
         logger.warning('Failed doc %s: %s', entry.doc_id, exc)
         try:
+            conn.rollback()
             log_doc(
                 conn, entry.doc_id, entry.politician_name, 'House',
                 entry.year, 0, status=f'error: {exc}',
@@ -119,6 +126,7 @@ def main() -> int:
     total_trades = 0
     total_inserted = 0
     errors = 0
+    scanned = 0
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = {pool.submit(process_doc, e, rate_limiter): e for e in pending}
         for fut in as_completed(futures):
@@ -126,12 +134,13 @@ def main() -> int:
             if 'error' in result:
                 errors += 1
             else:
+                scanned += result.get('scanned', False)
                 total_trades += result['trades']
                 total_inserted += result['inserted']
 
     logger.info(
-        'Done. %d docs, %d trades parsed, %d inserted, %d errors.',
-        len(pending), total_trades, total_inserted, errors,
+        'Done. %d docs, %d trades parsed, %d inserted, %d scanned (unreadable), %d errors.',
+        len(pending), total_trades, total_inserted, scanned, errors,
     )
     return 0
 

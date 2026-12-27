@@ -12,12 +12,23 @@ from typing import Any, Dict, List, Optional, Set
 
 import psycopg2
 import psycopg2.extensions
-import psycopg2.extras
+from psycopg2.extras import execute_values
+
+from .signal_tables import replace_unique_key
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "stock_data.db"
+
+
+# Foreign issuers often report home-market prices (Brazilian reais, Taiwan
+# dollars) that would be added up as US dollars. A trade far above the US quote
+# is one of those, so its price is treated as unknown: the trade still counts,
+# its value does not. Expects aliases t (transactions) and c (current_stock_data).
+USD_PRICE_SQL = """CASE WHEN c.country <> 'United States'
+                AND t.price_per_share > 3 * c.current_price
+           THEN NULL ELSE t.price_per_share END"""
 
 
 def ensure_schema(conn) -> None:
@@ -38,9 +49,12 @@ def ensure_schema(conn) -> None:
             price_per_share REAL,
             shares_owned_after REAL,
             is_open_market INTEGER DEFAULT 0,
-            UNIQUE(accession_number, reporter_name, transaction_date, shares)
+            line_no INTEGER
         )
     """)
+    cur.execute("ALTER TABLE insider_transactions ADD COLUMN IF NOT EXISTS line_no INTEGER")
+    replace_unique_key(cur, "insider_transactions", "uq_insider_filing_line",
+                       "ticker, accession_number, line_no")
     cur.execute("""
         CREATE INDEX IF NOT EXISTS idx_insider_ticker
             ON insider_transactions(ticker)
@@ -83,31 +97,34 @@ def ensure_schema(conn) -> None:
 
 
 def insert_transactions(conn, transactions: List[Dict[str, Any]]) -> int:
-    """Insert transactions, ignoring duplicates. Returns count inserted."""
-    inserted = 0
+    """Store the given filings' transactions. Returns the number of rows written.
+
+    A filing is replaced as a whole, so refreshing it cannot leave duplicates.
+    Rows are keyed by their line in the filing: an option exercise and the sale
+    of the same number of shares on the same day are two transactions.
+    """
+    if not transactions:
+        return 0
     cur = conn.cursor()
-    for txn in transactions:
-        try:
-            cur.execute("""
-                INSERT INTO insider_transactions
-                (ticker, cik, accession_number, filing_date, transaction_date,
-                 reporter_name, reporter_title, transaction_type, shares,
-                 price_per_share, shares_owned_after, is_open_market)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT DO NOTHING
-            """, (
-                txn["ticker"], txn["cik"], txn["accession_number"],
-                txn["filing_date"], txn["transaction_date"],
-                txn["reporter_name"], txn.get("reporter_title", ""),
-                txn["transaction_type"], txn["shares"],
-                txn.get("price_per_share"), txn.get("shares_owned_after"),
-                txn.get("is_open_market", 0),
-            ))
-            inserted += cur.rowcount
-        except Exception:
-            conn.rollback()
+    filings = sorted({(t["ticker"], t["accession_number"]) for t in transactions})
+    execute_values(cur, """
+        DELETE FROM insider_transactions t USING (VALUES %s) AS f(ticker, accession)
+        WHERE t.ticker = f.ticker AND t.accession_number = f.accession
+    """, filings, page_size=5000)
+    execute_values(cur, """
+        INSERT INTO insider_transactions
+        (ticker, cik, accession_number, filing_date, transaction_date,
+         reporter_name, reporter_title, transaction_type, shares,
+         price_per_share, shares_owned_after, is_open_market, line_no)
+        VALUES %s
+    """, [(
+        t["ticker"], t["cik"], t["accession_number"], t["filing_date"],
+        t["transaction_date"], t["reporter_name"], t.get("reporter_title", ""),
+        t["transaction_type"], t["shares"], t.get("price_per_share"),
+        t.get("shares_owned_after"), t.get("is_open_market", 0), t["line_no"],
+    ) for t in transactions], page_size=5000)
     conn.commit()
-    return inserted
+    return len(transactions)
 
 
 def log_fetch(conn, ticker: str, cik: str,
@@ -273,12 +290,12 @@ def compute_insider_signal(conn, ticker: str,
 
     # Use a plain cursor (not dict) since we unpack by position below
     cur = conn.cursor(cursor_factory=psycopg2.extensions.cursor)
-    cur.execute("""
-        SELECT transaction_type, shares, price_per_share, transaction_date,
-               reporter_name, is_open_market
-        FROM insider_transactions
-        WHERE ticker = %s AND transaction_date >= %s AND is_open_market = 1
-        ORDER BY transaction_date DESC
+    cur.execute(f"""
+        SELECT t.transaction_type, t.shares, {USD_PRICE_SQL}, t.transaction_date,
+               t.reporter_name, t.is_open_market
+        FROM insider_transactions t LEFT JOIN current_stock_data c USING (ticker)
+        WHERE ticker = %s AND t.transaction_date >= %s AND t.is_open_market = 1
+        ORDER BY t.transaction_date DESC
     """, (ticker, cutoff))
     rows = cur.fetchall()
 
@@ -312,12 +329,12 @@ def compute_all_insider_signals(conn, lookback_days: int = 180) -> Dict[str, Dic
 
     # 1) Recent open-market rows for all tickers (drives main aggregation).
     cur = conn.cursor(cursor_factory=psycopg2.extensions.cursor)
-    cur.execute("""
-        SELECT ticker, transaction_type, shares, price_per_share, transaction_date,
-               reporter_name, is_open_market
-        FROM insider_transactions
-        WHERE transaction_date >= %s AND is_open_market = 1
-        ORDER BY ticker, transaction_date DESC
+    cur.execute(f"""
+        SELECT ticker, t.transaction_type, t.shares, {USD_PRICE_SQL}, t.transaction_date,
+               t.reporter_name, t.is_open_market
+        FROM insider_transactions t LEFT JOIN current_stock_data c USING (ticker)
+        WHERE t.transaction_date >= %s AND t.is_open_market = 1
+        ORDER BY ticker, t.transaction_date DESC
     """, (cutoff,))
     rows_by_ticker: Dict[str, list] = {}
     for r in cur.fetchall():

@@ -5,15 +5,20 @@ Fetches and parses Form 4 filings (insider trades) from SEC EDGAR.
 SEC requirements: User-Agent header required, max 10 req/s.
 """
 
+import csv
 import gzip
+import io
 import json
 import logging
+import re
 import threading
 import time
 import xml.etree.ElementTree as ET
+import zipfile
+from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
@@ -22,6 +27,7 @@ logger = logging.getLogger(__name__)
 SEC_BASE = "https://data.sec.gov"
 SEC_FULL_INDEX = "https://efts.sec.gov"
 USER_AGENT = "InvestAnalyzer admin@example.com"
+INSIDER_BULK_PAGE = "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets"
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent.parent
 CIK_MAP_PATH = PROJECT_ROOT / "data" / "sec_edgar" / "raw" / "ticker_to_cik.json"
@@ -136,8 +142,13 @@ def fetch_submissions(cik: str,
 
 def extract_form4_filings(submissions: Dict[str, Any],
                           since_date: str = "2024-01-01",
-                          max_filings: int = 20) -> List[Dict[str, str]]:
-    """Extract Form 4 filings from submissions JSON, capped at max_filings most recent."""
+                          max_filings: Optional[int] = None) -> List[Dict[str, str]]:
+    """Extract Form 4 filings since a date, newest first.
+
+    There is no cap by default: large companies file 50+ Form 4s a year, so a
+    small cap silently shortens the signal window and removes the baseline that
+    the buy/sell trends are measured against.
+    """
     recent = submissions.get("filings", {}).get("recent", {})
     forms = recent.get("form", [])
     dates = recent.get("filingDate", [])
@@ -157,7 +168,7 @@ def extract_form4_filings(submissions: Dict[str, Any],
             "accession_number": accessions[i],
             "primary_document": primary_docs[i],
         })
-        if len(filings) >= max_filings:
+        if max_filings is not None and len(filings) >= max_filings:
             break
 
     return filings
@@ -187,6 +198,13 @@ def parse_form4_xml(xml_text: str, ticker: str, cik: str,
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
         logger.debug("XML parse error for %s/%s: %s", ticker, accession, exc)
+        return []
+
+    # A company's submissions also list Form 4s it filed as an *owner* of other
+    # companies (e.g. a holding company buying a stake). Those are not insider
+    # trades in this ticker.
+    issuer_cik = _xml_text(root, ".//issuer/issuerCik")
+    if issuer_cik and _cik_key(issuer_cik) != _cik_key(cik):
         return []
 
     # Reporter info
@@ -236,7 +254,7 @@ def parse_form4_xml(xml_text: str, ticker: str, cik: str,
             "cik": cik,
             "accession_number": accession,
             "filing_date": filing_date,
-            "transaction_date": tx_date_str or filing_date,
+            "transaction_date": _clean_transaction_date(tx_date_str, filing_date),
             "reporter_name": reporter_name,
             "reporter_title": reporter_title,
             "transaction_type": tx_type.upper(),
@@ -244,6 +262,7 @@ def parse_form4_xml(xml_text: str, ticker: str, cik: str,
             "price_per_share": price,
             "shares_owned_after": owned_after,
             "is_open_market": is_open_market,
+            "line_no": len(transactions),
         })
 
     return transactions
@@ -255,11 +274,13 @@ def fetch_insider_data_for_ticker(
     rate_limiter: Optional[TokenBucketRateLimiter] = None,
     since_date: str = "2024-01-01",
     known_accessions: Optional[Set[str]] = None,
+    failures: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Full pipeline: fetch submissions -> extract Form 4s -> parse XML -> return transactions.
 
-    Skips already-known accession numbers for incremental runs.
+    Skips already-known accession numbers for incremental runs. Accessions that
+    could not be downloaded are appended to ``failures`` when it is given.
     """
     if known_accessions is None:
         known_accessions = set()
@@ -291,10 +312,125 @@ def fetch_insider_data_for_ticker(
             new_count += 1
         except Exception as exc:
             logger.warning("Failed to fetch/parse Form 4 for %s acc=%s: %s", ticker, acc, exc)
+            if failures is not None:
+                failures.append(acc)
 
     logger.debug("%s: %d new filings parsed, %d skipped (known), %d transactions",
                  ticker, new_count, skipped, len(all_transactions))
     return all_transactions
+
+
+def _cik_key(cik: str) -> str:
+    """Normalize a CIK for comparison (leading zeros are optional)."""
+    return cik.strip().lstrip("0")
+
+
+def _clean_transaction_date(raw: Optional[str], filing_date: str) -> str:
+    """Return YYYY-MM-DD, falling back to the filing date.
+
+    Filers sometimes append a timezone offset or mistype the year. A trade
+    cannot happen after it was filed, so a later date is treated as a typo.
+    """
+    value = (raw or "")[:10]
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return filing_date
+    return value if value <= filing_date else filing_date
+
+
+def list_insider_bulk_quarters(
+    rate_limiter: Optional[TokenBucketRateLimiter] = None,
+) -> List[Tuple[str, str]]:
+    """List SEC's quarterly Form 3/4/5 data sets as (quarter, url), newest first.
+
+    URLs are read from the index page because SEC has moved the files between
+    directories.
+    """
+    page = _sec_get(INSIDER_BULK_PAGE, rate_limiter).decode("utf-8", errors="replace")
+    found: Dict[str, str] = {}
+    for path, quarter in re.findall(r'href="([^"]*?(\d{4}q[1-4])_form345\.zip)"', page):
+        url = path if path.startswith("http") else f"https://www.sec.gov{path}"
+        found.setdefault(quarter, url)
+    return sorted(found.items(), reverse=True)
+
+
+def quarter_end(quarter: str) -> str:
+    """Last calendar day of a quarter such as '2026q3', as YYYY-MM-DD."""
+    year, q = int(quarter[:4]), int(quarter[-1])
+    next_start = date(year + 1, 1, 1) if q == 4 else date(year, q * 3 + 1, 1)
+    return (next_start - timedelta(days=1)).isoformat()
+
+
+def parse_insider_bulk_zip(
+    zip_bytes: bytes,
+    cik_to_tickers: Dict[str, List[str]],
+) -> List[Dict[str, Any]]:
+    """Parse one quarterly data set into transaction dicts for known issuers.
+
+    ``cik_to_tickers`` maps a CIK without leading zeros to every ticker of that
+    issuer, so each share class gets its own rows. Only original Form 4s are
+    kept, matching the per-company fetch.
+    """
+    with zipfile.ZipFile(BytesIO(zip_bytes)) as zf:
+        def rows(name: str):
+            with zf.open(name) as handle:
+                yield from csv.DictReader(
+                    io.TextIOWrapper(handle, encoding="utf-8", errors="replace"),
+                    delimiter="\t", quoting=csv.QUOTE_NONE,
+                )
+
+        filings: Dict[str, Tuple[str, str]] = {}
+        for row in rows("SUBMISSION.tsv"):
+            cik = _cik_key(row["ISSUERCIK"])
+            if row["DOCUMENT_TYPE"] == "4" and cik in cik_to_tickers:
+                filings[row["ACCESSION_NUMBER"]] = (cik, _parse_bulk_date(row["FILING_DATE"]) or "")
+
+        owners: Dict[str, Tuple[str, str]] = {}
+        for row in rows("REPORTINGOWNER.tsv"):
+            acc = row["ACCESSION_NUMBER"]
+            if acc in filings and acc not in owners:
+                title = row["RPTOWNER_TITLE"] or row["RPTOWNER_RELATIONSHIP"]
+                owners[acc] = (row["RPTOWNERNAME"].strip(), (title or "").strip())
+
+        transactions: List[Dict[str, Any]] = []
+        line_numbers: Dict[str, int] = {}
+        for row in rows("NONDERIV_TRANS.tsv"):
+            acc = row["ACCESSION_NUMBER"]
+            shares = _safe_float(row["TRANS_SHARES"])
+            code = (row["TRANS_CODE"] or "").upper()
+            if acc not in filings or not shares or not code:
+                continue
+            cik, filing_date = filings[acc]
+            name, title = owners.get(acc, ("", ""))
+            line_no = line_numbers.get(acc, 0)
+            line_numbers[acc] = line_no + 1
+            for ticker in cik_to_tickers[cik]:
+                transactions.append({
+                    "ticker": ticker,
+                    "cik": cik.zfill(10),
+                    "accession_number": acc,
+                    "filing_date": filing_date,
+                    "transaction_date": _clean_transaction_date(
+                        _parse_bulk_date(row["TRANS_DATE"]), filing_date),
+                    "reporter_name": name,
+                    "reporter_title": title,
+                    "transaction_type": code,
+                    "shares": shares,
+                    "price_per_share": _safe_float(row["TRANS_PRICEPERSHARE"]),
+                    "shares_owned_after": _safe_float(row["SHRS_OWND_FOLWNG_TRANS"]),
+                    "is_open_market": 1 if code in ("P", "S") else 0,
+                    "line_no": line_no,
+                })
+    return transactions
+
+
+def _parse_bulk_date(raw: Optional[str]) -> Optional[str]:
+    """Convert the data sets' DD-MON-YYYY dates to YYYY-MM-DD."""
+    try:
+        return datetime.strptime((raw or "").strip(), "%d-%b-%Y").strftime("%Y-%m-%d")
+    except ValueError:
+        return None
 
 
 def _xml_text(element: ET.Element, xpath: str) -> Optional[str]:

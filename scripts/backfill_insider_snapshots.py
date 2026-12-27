@@ -27,6 +27,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from invest.data.db import get_connection
 from invest.data.insider_db import (
+    USD_PRICE_SQL,
     _aggregate_insider_rows,
     _trends_from_aggregates,
     ensure_schema,
@@ -107,12 +108,12 @@ def backfill(tickers: set[str] | None = None, lookback_days: int = 180) -> int:
     try:
         ensure_schema(conn)
         cur = conn.cursor()
-        cur.execute("""
-            SELECT ticker, transaction_type, shares, price_per_share,
-                   transaction_date, reporter_name, is_open_market
-            FROM insider_transactions
-            WHERE is_open_market = 1
-            ORDER BY ticker, transaction_date
+        cur.execute(f"""
+            SELECT ticker, t.transaction_type, t.shares, {USD_PRICE_SQL},
+                   t.transaction_date, t.reporter_name, t.is_open_market
+            FROM insider_transactions t LEFT JOIN current_stock_data c USING (ticker)
+            WHERE t.is_open_market = 1
+            ORDER BY ticker, t.transaction_date
         """)
         rows = cur.fetchall()
         if tickers:

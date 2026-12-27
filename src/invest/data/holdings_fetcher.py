@@ -6,11 +6,15 @@ Iterates over a curated list of "smart money" fund CIKs.
 Reuses rate limiter and HTTP helpers from insider_fetcher.
 """
 
+import io
 import json
 import logging
+import re
+import time
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 from .insider_fetcher import (
     TokenBucketRateLimiter,
@@ -23,6 +27,14 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).parent.parent.parent.parent
 SMART_MONEY_PATH = PROJECT_ROOT / "data" / "sec_edgar" / "smart_money_funds.json"
 CUSIP_MAP_PATH = PROJECT_ROOT / "data" / "sec_edgar" / "cusip_to_ticker.json"
+
+# SEC's fails-to-deliver files pair every CUSIP with its trading symbol. They
+# are the only free public source of that mapping.
+FTD_PAGE = "https://www.sec.gov/data-research/sec-markets-data/fails-deliver-data"
+CUSIP_MAP_MAX_AGE_DAYS = 30
+
+# 13F values were reported in thousands of dollars until this filing date.
+VALUE_IN_DOLLARS_SINCE = "2023-01-03"
 
 # 13F information table XML namespace
 NS_13F = "http://www.sec.gov/edgar/document/thirteenf/informationtable"
@@ -56,76 +68,109 @@ def save_cusip_map(cusip_map: Dict[str, str]) -> None:
     CUSIP_MAP_PATH.write_text(json.dumps(cusip_map, indent=2, sort_keys=True))
 
 
+def symbol_key(symbol: str) -> str:
+    """Normalize a symbol so 'BRK-B', 'BRK.B' and 'BRKB' compare equal."""
+    return re.sub(r"[^A-Z0-9]", "", symbol.upper())
+
+
+def build_cusip_map(
+    rate_limiter: Optional[TokenBucketRateLimiter] = None,
+    max_files: int = 8,
+) -> Dict[str, str]:
+    """Build a CUSIP -> symbol map from the latest fails-to-deliver files."""
+    page = _sec_get(FTD_PAGE, rate_limiter).decode("utf-8", errors="replace")
+    paths = re.findall(r'href="([^"]*cnsfails(\d{6}[ab])\.zip)"', page)
+    newest = sorted(set(paths), key=lambda p: p[1], reverse=True)[:max_files]
+    cusip_map: Dict[str, str] = {}
+    for path, _ in reversed(newest):  # oldest first, so the newest symbol wins
+        url = path if path.startswith("http") else f"https://www.sec.gov{path}"
+        with zipfile.ZipFile(io.BytesIO(_sec_get(url, rate_limiter))) as zf:
+            text = zf.read(zf.namelist()[0]).decode("latin-1")
+        for line in text.splitlines()[1:]:
+            parts = line.split("|")
+            if len(parts) >= 3 and len(parts[1]) == 9 and parts[2]:
+                cusip_map[parts[1]] = parts[2]
+    return cusip_map
+
+
+def get_cusip_map(
+    universe: Iterable[str],
+    rate_limiter: Optional[TokenBucketRateLimiter] = None,
+) -> Dict[str, str]:
+    """Return CUSIP -> ticker, using the universe's own ticker spelling.
+
+    The raw map is cached on disk and rebuilt when older than
+    CUSIP_MAP_MAX_AGE_DAYS. Symbols outside the universe are kept as they are.
+    Tickers with an exchange suffix ('.DE') are foreign listings that a 13F
+    never reports, so they are not matched.
+    """
+    raw = load_cusip_map()
+    fresh = raw and (
+        time.time() - CUSIP_MAP_PATH.stat().st_mtime < CUSIP_MAP_MAX_AGE_DAYS * 86400)
+    if not fresh:
+        try:
+            raw = {**raw, **build_cusip_map(rate_limiter)}
+            save_cusip_map(raw)
+        except Exception as exc:
+            logger.warning("Could not refresh the CUSIP map: %s", exc)
+    spelling = {symbol_key(t): t for t in universe if "." not in t}
+    return {cusip: spelling.get(symbol_key(sym), sym) for cusip, sym in raw.items()}
+
+
 def extract_13f_filings(
     submissions: Dict[str, Any],
-    max_filings: int = 4,
-) -> List[Dict[str, str]]:
-    """Extract 13F-HR filings from submissions JSON (most recent N quarters)."""
+    max_quarters: int = 4,
+) -> Dict[str, List[Dict[str, str]]]:
+    """Group 13F-HR filings and amendments by quarter end, newest quarter first.
+
+    Within a quarter the filings are in filing order, original first.
+    """
     recent = submissions.get("filings", {}).get("recent", {})
-    forms = recent.get("form", [])
-    dates = recent.get("filingDate", [])
-    accessions = recent.get("accessionNumber", [])
-    primary_docs = recent.get("primaryDocument", [])
-
-    filings = []
-    for i, form in enumerate(forms):
-        if form != "13F-HR":
-            continue
-        if i >= len(dates) or i >= len(accessions) or i >= len(primary_docs):
-            break
-        filings.append({
-            "filing_date": dates[i],
-            "accession_number": accessions[i],
-            "primary_document": primary_docs[i],
-        })
-        if len(filings) >= max_filings:
-            break
-
-    return filings
+    quarters: Dict[str, List[Dict[str, str]]] = {}
+    for form, filed, period, acc in zip(
+        recent.get("form", []), recent.get("filingDate", []),
+        recent.get("reportDate", []), recent.get("accessionNumber", []),
+    ):
+        if form in ("13F-HR", "13F-HR/A") and period:
+            quarters.setdefault(period, []).append(
+                {"form": form, "filing_date": filed, "accession_number": acc})
+    latest = sorted(quarters, reverse=True)[:max_quarters]
+    return {q: sorted(quarters[q], key=lambda f: (f["filing_date"], f["accession_number"]))
+            for q in latest}
 
 
-def _find_info_table_doc(
-    cik: str,
-    accession: str,
-    rate_limiter: Optional[TokenBucketRateLimiter] = None,
-) -> Optional[str]:
-    """Find the information table XML document within a 13F filing index."""
-    cik_int = str(int(cik))
-    acc_no_dash = accession.replace("-", "")
-    index_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_no_dash}/index.json"
-
-    try:
-        data = _sec_get(index_url, rate_limiter)
-        index_data = json.loads(data)
-        items = index_data.get("directory", {}).get("item", [])
-        for item in items:
-            name = item.get("name", "").lower()
-            if "infotable" in name and name.endswith(".xml"):
-                return item["name"]
-    except Exception as exc:
-        logger.debug("Failed to fetch filing index for %s/%s: %s", cik, accession, exc)
-
-    return None
+def _filing_url(cik: str, accession: str, name: str) -> str:
+    return (f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/"
+            f"{accession.replace('-', '')}/{name}")
 
 
 def fetch_holdings_xml(
     fund_cik: str,
     accession: str,
-    primary_doc: str,
     rate_limiter: Optional[TokenBucketRateLimiter] = None,
 ) -> str:
-    """Fetch the 13F information table XML."""
-    cik_int = str(int(fund_cik))
-    acc_no_dash = accession.replace("-", "")
+    """Fetch the 13F information table XML.
 
-    # The primary doc is often the cover page, not the holdings table.
-    # Try to find the actual infotable document.
-    info_doc = _find_info_table_doc(fund_cik, accession, rate_limiter)
-    doc_name = info_doc or primary_doc.split("/")[-1]
+    Filers choose the table's file name, so it is found by elimination: a 13F
+    has two XML documents and the cover page is always primary_doc.xml.
+    """
+    index = json.loads(_sec_get(_filing_url(fund_cik, accession, "index.json"), rate_limiter))
+    names = [item["name"] for item in index.get("directory", {}).get("item", [])]
+    tables = [n for n in names if n.lower().endswith(".xml") and n.lower() != "primary_doc.xml"]
+    if not tables:
+        raise ValueError(f"No information table in 13F {accession}")
+    return _sec_get(_filing_url(fund_cik, accession, tables[0]), rate_limiter).decode(
+        "utf-8", errors="replace")
 
-    url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_no_dash}/{doc_name}"
-    data = _sec_get(url, rate_limiter)
-    return data.decode("utf-8", errors="replace")
+
+def _is_restatement(
+    fund_cik: str,
+    accession: str,
+    rate_limiter: Optional[TokenBucketRateLimiter] = None,
+) -> bool:
+    """Whether an amendment replaces the original (else it only adds holdings)."""
+    cover = _sec_get(_filing_url(fund_cik, accession, "primary_doc.xml"), rate_limiter)
+    return b"RESTATEMENT" in cover.upper()
 
 
 def parse_holdings_xml(
@@ -134,130 +179,101 @@ def parse_holdings_xml(
     fund_cik: str,
     filing_date: str,
     cusip_map: Dict[str, str],
+    report_date: str,
 ) -> List[Dict[str, Any]]:
     """
-    Parse 13F information table XML to extract holdings.
+    Parse 13F information table XML into one holding per security.
 
-    Returns list of holding dicts ready for DB insertion.
+    A fund lists the same security once per sub-manager, so those lines are
+    added up. Options (putCall) and bonds (PRN amounts) are skipped: a put is a
+    bearish position and neither is a number of shares held.
     """
-    holdings = []
-
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
-        logger.debug("XML parse error for 13F %s/%s: %s", fund_name, filing_date, exc)
-        return []
-
-    # Determine quarter from filing date (e.g., "2025-11-14" -> "2025Q3")
-    quarter = _filing_date_to_quarter(filing_date)
+    root = ET.fromstring(xml_text)
+    quarter = _report_date_to_quarter(report_date)
+    value_scale = 1 if filing_date >= VALUE_IN_DOLLARS_SINCE else 1000
 
     # Try namespaced and non-namespaced paths
-    info_tables = root.findall(f".//{{{NS_13F}}}infoTable")
-    if not info_tables:
-        info_tables = root.findall(".//infoTable")
+    info_tables = root.findall(f".//{{{NS_13F}}}infoTable") or root.findall(".//infoTable")
 
+    holdings: Dict[str, Dict[str, Any]] = {}
     for entry in info_tables:
-        issuer = _ns_text(entry, "nameOfIssuer") or ""
-        cusip = _ns_text(entry, "cusip") or ""
-        shares_str = _ns_text(entry, "shrsOrPrnAmt/sshPrnamt") or _ns_text(entry, "sshPrnamt")
-        value_str = _ns_text(entry, "value")
-
-        shares = _safe_float(shares_str)
-        value_usd = _safe_float(value_str)
-
-        # 13F values are reported in thousands
-        if value_usd is not None:
-            value_usd *= 1000
-
-        ticker = cusip_map.get(cusip, "")
-
-        holdings.append({
+        if _ns_text(entry, "putCall"):
+            continue
+        if (_ns_text(entry, "shrsOrPrnAmt/sshPrnamtType") or "SH").upper() != "SH":
+            continue
+        cusip = (_ns_text(entry, "cusip") or "").upper().zfill(9)
+        shares = _safe_float(_ns_text(entry, "shrsOrPrnAmt/sshPrnamt")) or 0.0
+        value_usd = (_safe_float(_ns_text(entry, "value")) or 0.0) * value_scale
+        if shares <= 0:
+            continue
+        row = holdings.setdefault(cusip, {
             "fund_name": fund_name,
             "fund_cik": fund_cik,
             "filing_date": filing_date,
             "quarter": quarter,
             "cusip": cusip,
-            "ticker": ticker,
-            "issuer_name": issuer.strip(),
-            "shares": shares,
-            "value_usd": value_usd,
+            "ticker": cusip_map.get(cusip, ""),
+            "issuer_name": (_ns_text(entry, "nameOfIssuer") or "").strip(),
+            "shares": 0.0,
+            "value_usd": 0.0,
         })
+        row["shares"] += shares
+        row["value_usd"] += value_usd
 
-    return holdings
+    return list(holdings.values())
 
 
 def fetch_holdings_for_fund(
     fund_name: str,
     fund_cik: str,
     rate_limiter: Optional[TokenBucketRateLimiter] = None,
-    known_accessions: Optional[Set[str]] = None,
+    known_filing_dates: Optional[Set[str]] = None,
     cusip_map: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Full pipeline for one fund: fetch submissions -> extract 13Fs -> parse holdings.
+    Fetch a fund's last four quarters of holdings, amendments applied.
+
+    Quarters whose latest filing is already stored are skipped. Rows carry the
+    date of the quarter's latest filing, so a later amendment is noticed. A
+    download error aborts the fund rather than storing part of a quarter.
     """
-    if known_accessions is None:
-        known_accessions = set()
-    if cusip_map is None:
-        cusip_map = load_cusip_map()
+    known_filing_dates = known_filing_dates or set()
+    cusip_map = load_cusip_map() if cusip_map is None else cusip_map
 
-    submissions = fetch_submissions(fund_cik, rate_limiter)
-    filings = extract_13f_filings(submissions)
+    all_holdings: List[Dict[str, Any]] = []
+    quarters = extract_13f_filings(fetch_submissions(fund_cik, rate_limiter))
+    if not quarters:
+        raise ValueError(f"No 13F filings for {fund_name} (CIK {fund_cik})")
 
-    all_holdings = []
-    new_count = 0
-    skipped = 0
-
-    for filing in filings:
-        acc = filing["accession_number"]
-        if acc in known_accessions:
-            skipped += 1
+    for report_date, filings in quarters.items():
+        latest_date = filings[-1]["filing_date"]
+        if latest_date in known_filing_dates:
             continue
-
-        try:
-            xml_text = fetch_holdings_xml(
-                fund_cik, acc, filing["primary_document"], rate_limiter,
+        merged: Dict[str, Dict[str, Any]] = {}
+        for filing in filings:
+            acc = filing["accession_number"]
+            rows = parse_holdings_xml(
+                fetch_holdings_xml(fund_cik, acc, rate_limiter),
+                fund_name, fund_cik, filing["filing_date"], cusip_map, report_date,
             )
-            holdings = parse_holdings_xml(
-                xml_text, fund_name, fund_cik,
-                filing["filing_date"], cusip_map,
-            )
-            all_holdings.extend(holdings)
-            new_count += 1
-        except Exception as exc:
-            logger.warning("Failed to fetch/parse 13F for %s acc=%s: %s", fund_name, acc, exc)
-
-    logger.debug(
-        "%s: %d new 13F filings parsed, %d skipped, %d holdings",
-        fund_name, new_count, skipped, len(all_holdings),
-    )
+            if filing["form"] == "13F-HR/A" and _is_restatement(fund_cik, acc, rate_limiter):
+                merged = {}
+            for row in rows:
+                if row["cusip"] in merged:
+                    merged[row["cusip"]]["shares"] += row["shares"]
+                    merged[row["cusip"]]["value_usd"] += row["value_usd"]
+                else:
+                    merged[row["cusip"]] = row
+        for row in merged.values():
+            row["filing_date"] = latest_date
+        all_holdings.extend(merged.values())
     return all_holdings
 
 
-def _filing_date_to_quarter(filing_date: str) -> str:
-    """Convert filing date to approximate reporting quarter (e.g., '2025Q3').
-
-    13F filings are due 45 days after quarter end:
-    Q1 (Mar 31) -> filed by May 15
-    Q2 (Jun 30) -> filed by Aug 14
-    Q3 (Sep 30) -> filed by Nov 14
-    Q4 (Dec 31) -> filed by Feb 14
-    """
-    try:
-        month = int(filing_date.split("-")[1])
-        year = int(filing_date.split("-")[0])
-        if month <= 2:
-            return f"{year - 1}Q4"
-        elif month <= 5:
-            return f"{year}Q1"
-        elif month <= 8:
-            return f"{year}Q2"
-        elif month <= 11:
-            return f"{year}Q3"
-        else:
-            return f"{year}Q4"
-    except (IndexError, ValueError):
-        return ""
+def _report_date_to_quarter(report_date: str) -> str:
+    """Convert a quarter-end date to a label ('2026-09-30' -> '2026Q3')."""
+    year, month = report_date.split("-")[:2]
+    return f"{year}Q{(int(month) + 2) // 3}"
 
 
 def _ns_text(element: ET.Element, tag: str) -> Optional[str]:

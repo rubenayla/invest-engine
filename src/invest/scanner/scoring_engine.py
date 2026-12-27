@@ -524,7 +524,9 @@ class ScoringEngine:
         details: Dict[str, Any] = {}
         scores = []
 
-        activist_count = activist.get('activist_count', 0)
+        # A 13D holder who is selling down is not a bullish signal.
+        activist_count = (activist.get('activist_count', 0)
+                          - activist.get('activist_reducing_count', 0))
         passive_count = activist.get('passive_count', 0)
         max_stake = activist.get('max_stake_pct')
         total_holders = activist.get('total_holders_5pct', 0)

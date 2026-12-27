@@ -5,8 +5,8 @@ Fetches and parses SC 13D/13G filings (5%+ ownership stakes) from SEC EDGAR.
 Reuses rate limiter and HTTP helpers from insider_fetcher.
 """
 
-import json
 import logging
+import re
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Set
 
@@ -18,17 +18,26 @@ from .insider_fetcher import (
 
 logger = logging.getLogger(__name__)
 
-FORM_13D_TYPES = {"SC 13D", "SC 13D/A"}
-FORM_13G_TYPES = {"SC 13G", "SC 13G/A"}
+# EDGAR renamed these forms when structured XML became mandatory in December
+# 2024: "SC 13D" filings are older, "SCHEDULE 13D" filings are newer.
+FORM_13D_TYPES = {"SC 13D", "SC 13D/A", "SCHEDULE 13D", "SCHEDULE 13D/A"}
+FORM_13G_TYPES = {"SC 13G", "SC 13G/A", "SCHEDULE 13G", "SCHEDULE 13G/A"}
 ALL_13DG_TYPES = FORM_13D_TYPES | FORM_13G_TYPES
 
 
 def extract_13d_filings(
     submissions: Dict[str, Any],
     since_date: str = "2024-01-01",
-    max_filings: int = 30,
+    max_filings: int = 100,
+    own_cik: str = "",
 ) -> List[Dict[str, str]]:
-    """Extract SC 13D/13G filings from submissions JSON."""
+    """Extract 13D/13G filings from submissions JSON.
+
+    Banks and asset managers also appear as the *filer* of 13D/13Gs about other
+    companies. Filings whose accession prefix is ``own_cik`` are such reports and
+    are skipped without downloading them.
+    """
+    own_prefix = own_cik.zfill(10) if own_cik else None
     recent = submissions.get("filings", {}).get("recent", {})
     forms = recent.get("form", [])
     dates = recent.get("filingDate", [])
@@ -42,6 +51,8 @@ def extract_13d_filings(
         if i >= len(dates) or i >= len(accessions) or i >= len(primary_docs):
             break
         if dates[i] < since_date:
+            continue
+        if own_prefix and accessions[i].startswith(own_prefix):
             continue
         filings.append({
             "filing_date": dates[i],
@@ -90,6 +101,9 @@ def parse_13d_xml(
     # Try XML parsing first
     try:
         root = ET.fromstring(xml_text)
+        if root.tag.endswith("edgarSubmission"):
+            return _parse_schedule_xml(
+                root, ticker, cik, filing_date, accession, form_type, is_activist)
         stakes = _parse_xml_structured(root, ticker, cik, filing_date, accession, form_type, is_activist)
         if stakes:
             return stakes
@@ -99,6 +113,58 @@ def parse_13d_xml(
     # Fall back to text extraction for SGML/HTML filings
     stakes = _parse_text_fallback(xml_text, ticker, cik, filing_date, accession, form_type, is_activist)
     return stakes
+
+
+def _parse_schedule_xml(
+    root: ET.Element,
+    ticker: str,
+    cik: str,
+    filing_date: str,
+    accession: str,
+    form_type: str,
+    is_activist: int,
+) -> List[Dict[str, Any]]:
+    """Parse the structured SCHEDULE 13D/13G format used since December 2024.
+
+    A filing by a group lists every member with the same or overlapping shares,
+    so it yields one stake: the member reporting the largest percentage.
+    """
+    # 13D and 13G use different namespaces and capitalisation for the same data.
+    for el in root.iter():
+        el.tag = el.tag.rsplit("}", 1)[-1]
+
+    issuer_cik = _xml_text_any(root, [".//issuerCik", ".//issuerCIK"])
+    if issuer_cik and issuer_cik.lstrip("0") != cik.lstrip("0"):
+        return []
+
+    best: Optional[Dict[str, Any]] = None
+    persons = root.findall(".//reportingPersonInfo") + root.findall(
+        ".//coverPageHeaderReportingPersonDetails")
+    for person in persons:
+        name = _xml_text_any(person, ["reportingPersonName"])
+        if not name:
+            continue
+        pct = _safe_float(_xml_text_any(person, ["percentOfClass", "classPercent"]))
+        shares = _safe_float(_xml_text_any(person, [
+            "aggregateAmountOwned",
+            "reportingPersonBeneficiallyOwnedAggregateNumberOfShares",
+        ]))
+        if best is None or (pct or 0) > (best["percent_of_class"] or 0):
+            best = {"holder_name": name, "percent_of_class": pct, "shares_held": shares}
+    if best is None:
+        return []
+
+    purpose = _xml_text_any(root, [".//item4/transactionPurpose"]) or ""
+    return [{
+        "ticker": ticker,
+        "cik": cik,
+        "accession_number": accession,
+        "filing_date": filing_date,
+        "form_type": form_type,
+        "purpose_text": re.sub(r"\s+", " ", purpose)[:500],
+        "is_activist": is_activist,
+        **best,
+    }]
 
 
 def _parse_xml_structured(
@@ -164,8 +230,6 @@ def _parse_text_fallback(
     is_activist: int,
 ) -> List[Dict[str, Any]]:
     """Extract stake info from plain text / SGML filings via regex-like patterns."""
-    import re
-
     holder_name = ""
     shares = None
     pct = None
@@ -231,17 +295,19 @@ def fetch_activist_data_for_ticker(
     rate_limiter: Optional[TokenBucketRateLimiter] = None,
     since_date: str = "2024-01-01",
     known_accessions: Optional[Set[str]] = None,
+    failures: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Full pipeline: fetch submissions -> extract 13D/13G -> parse -> return stakes.
 
-    Skips already-known accession numbers for incremental runs.
+    Skips already-known accession numbers for incremental runs. Accessions that
+    could not be downloaded are appended to ``failures`` when it is given.
     """
     if known_accessions is None:
         known_accessions = set()
 
     submissions = fetch_submissions(cik, rate_limiter)
-    filings = extract_13d_filings(submissions, since_date=since_date)
+    filings = extract_13d_filings(submissions, since_date=since_date, own_cik=cik)
 
     all_stakes = []
     new_count = 0
@@ -264,6 +330,8 @@ def fetch_activist_data_for_ticker(
             new_count += 1
         except Exception as exc:
             logger.warning("Failed to fetch/parse 13D/G for %s acc=%s: %s", ticker, acc, exc)
+            if failures is not None:
+                failures.append(acc)
 
     logger.debug(
         "%s: %d new 13D/G filings parsed, %d skipped, %d stakes",
@@ -286,6 +354,6 @@ def _safe_float(val: Optional[str]) -> Optional[float]:
     if val is None:
         return None
     try:
-        return float(val.replace(",", ""))
+        return float(val.replace(",", "").rstrip("% "))
     except (ValueError, TypeError):
         return None

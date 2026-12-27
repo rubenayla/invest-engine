@@ -1189,17 +1189,22 @@ class HTMLGenerator:
                 sell_color = 'grey' if (sell_trend is not None and sell_trend < 0.7) else 'red'
                 tags.append((sell_color, label, ticker))
 
-        # Activist stakes (13D = activist, 13G = passive)
+        # Large stakes (13D = may seek influence, 13G = passive). Founders and
+        # parent companies file 13Ds too, so the pill names the form and holder
+        # instead of calling every one an activist.
         if activist and activist.get('has_data'):
             activist_count = activist.get('activist_count', 0)
             passive_count = activist.get('passive_count', 0)
-            max_pct = activist.get('max_stake_pct')
+            pct = activist.get('recent_activist_pct')
             name = activist.get('recent_activist_name', '')
+            change = activist.get('recent_activist_change')
 
             if activist_count > 0:
-                pct_str = f" {max_pct:.0f}%" if max_pct else ""
-                name_str = f" {name[:15]}" if name else ""
-                tags.append(('orange', f"activist stake{pct_str}{name_str}", None))
+                pct_str = f" {pct:.0f}%" if pct else ""
+                name_str = f" {name[:15].strip()}" if name else ""
+                change_str = {'new': ' (new)', 'increased': ' \u2191', 'reduced': ' \u2193'}.get(change, '')
+                color = 'grey' if change == 'reduced' else 'orange'
+                tags.append((color, f"13D stake{pct_str}{name_str}{change_str}", None))
             if passive_count > 0:
                 tags.append(('blue', f"{passive_count} passive stake{'s' if passive_count > 1 else ''}", None))
 
@@ -1220,7 +1225,7 @@ class HTMLGenerator:
             if new_positions:
                 tags.append(('green', f"{len(new_positions)} new fund position{'s' if len(new_positions) > 1 else ''}", None))
             elif notable:
-                names = ", ".join(n.split()[0][:10] for n in notable[:2])
+                names = ", ".join(n.split()[0][:12] for n in notable[:2])
                 tags.append(('blue', f"held by {names}", None))
             elif holders_count > 0:
                 tags.append(('blue', f"{holders_count} fund{'s' if holders_count > 1 else ''}", None))
@@ -1236,34 +1241,33 @@ class HTMLGenerator:
             sells = politician.get('sell_count', 0)
             score = politician.get('weighted_score', 0.0)
             top = politician.get('top_politicians', [])
-            top_raw = ''
-            top_name = ''
-            if top:
-                top_raw = top[0].get('name', '')
-                last = top_raw.split(',')[0].strip() if ',' in top_raw else top_raw.split()[-1]
-                top_name = f' · {last[:10]}'
 
-            def _gate_annotation(direction: str) -> str:
-                """Append ★/★★/★★★ + annualised α if (top politician, direction) gate-passes."""
-                if not top_raw:
+            def _top_trader(direction: str) -> str:
+                """Name the top politician who traded in this direction, plus
+                ★/★★/★★★ and annualised α if (politician, direction) gate-passes."""
+                side = 'buys' if direction == 'P' else 'sells'
+                name = next((p.get('name', '') for p in top if p.get(side, 0) > 0), '')
+                if not name:
                     return ''
-                g = evaluate('politician', top_raw, direction)
+                last = name.split(',')[0].strip() if ',' in name else name.split()[-1]
+                label = f' · {last[:10]}'
+                g = evaluate('politician', name, direction)
                 if g is None or not g.passes:
-                    return ''
+                    return label
                 ann = annualised_alpha(g)
                 sign = '+' if ann >= 0 else ''
-                return f' {confidence_tier(g)} {sign}{ann * 100:.1f}%/yr'
+                return f'{label} {confidence_tier(g)} {sign}{ann * 100:.1f}%/yr'
 
             if buys > 0 and score > 0:
                 tags.append((
                     'green',
-                    f"{buys} congress buy{'s' if buys > 1 else ''}{top_name}{_gate_annotation('P')}",
+                    f"{buys} congress buy{'s' if buys > 1 else ''}{_top_trader('P')}",
                     None,
                 ))
             if sells > 0 and score < 0:
                 tags.append((
                     'red',
-                    f"{sells} congress sell{'s' if sells > 1 else ''}{top_name}{_gate_annotation('S')}",
+                    f"{sells} congress sell{'s' if sells > 1 else ''}{_top_trader('S')}",
                     None,
                 ))
 
@@ -1282,7 +1286,7 @@ class HTMLGenerator:
         for color, label, click_ticker in tags:
             style = styles.get(color, styles['blue'])
             click_attr = f' onclick="openInsiderChart(\'{click_ticker}\')" style="{style} padding: 1px 5px; border-radius: 2px; font-size: 12px; font-weight: 500; display: inline-block; margin: 2px 0; font-family: Geist Mono, monospace; cursor: pointer;"' if click_ticker else f' style="{style} padding: 1px 5px; border-radius: 2px; font-size: 12px; font-weight: 500; display: inline-block; margin: 2px 0; font-family: Geist Mono, monospace;"'
-            html_parts.append(f'<span{click_attr}>{label}</span>')
+            html_parts.append(f'<span{click_attr}>{html.escape(label)}</span>')
 
         return "<br>".join(html_parts)
 

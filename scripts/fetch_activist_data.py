@@ -33,6 +33,7 @@ from invest.data.activist_db import (
     insert_stakes,
     log_fetch,
 )
+from invest.data.signal_tables import incremental_since, load_fetch_log
 
 logger = logging.getLogger(__name__)
 
@@ -47,25 +48,29 @@ def fetch_one_ticker(
     """Fetch activist data for a single ticker. Returns summary dict."""
     conn = get_connection()
     try:
-        ensure_schema(conn)
         known = set() if force_refresh else get_known_accessions(conn, ticker)
 
+        failures: list[str] = []
         stakes = fetch_activist_data_for_ticker(
             ticker, cik,
             rate_limiter=rate_limiter,
             since_date=since_date,
             known_accessions=known,
+            failures=failures,
         )
 
         inserted = 0
         if stakes:
             inserted = insert_stakes(conn, stakes)
 
-        log_fetch(conn, ticker, cik, filing_count=len(stakes), status="ok")
+        # Anything but 'ok' makes the next run repeat this ticker's full window.
+        status = f"partial: {len(failures)} filings failed" if failures else "ok"
+        log_fetch(conn, ticker, cik, filing_count=len(stakes), status=status)
         return {"ticker": ticker, "stakes": len(stakes), "inserted": inserted}
     except Exception as exc:
         logger.warning("Failed %s: %s", ticker, exc)
         try:
+            conn.rollback()
             log_fetch(conn, ticker, cik, filing_count=0, status=f"error: {exc}")
         except Exception:
             pass
@@ -83,8 +88,10 @@ def main() -> int:
                         help="How far back to look for filings (default: 730)")
     parser.add_argument("--force-refresh", action="store_true",
                         help="Re-fetch even if accessions are already known")
-    parser.add_argument("--max-workers", type=int, default=4,
-                        help="Max concurrent ticker fetches (default: 4)")
+    parser.add_argument("--max-workers", type=int, default=8,
+                        help="Max concurrent ticker fetches (default: 8)")
+    parser.add_argument("--rate", type=float, default=8.0,
+                        help="Requests per second (SEC allows 10 in total; default: 8)")
     args = parser.parse_args()
 
     cik_map = load_cik_map()
@@ -99,7 +106,14 @@ def main() -> int:
         if missing:
             logger.warning("No CIK mapping for: %s", ", ".join(missing))
     else:
-        ticker_cik = cik_map
+        # Scope to tickers in our DB universe (not the entire SEC CIK map)
+        from invest.data.stock_data_reader import StockDataReader
+        try:
+            universe = StockDataReader().get_all_tickers()
+        except Exception as exc:
+            logger.error("Cannot read the ticker universe: %s", exc)
+            return 1
+        ticker_cik = {t: cik_map[t] for t in universe if t in cik_map}
 
     logger.info("Fetching activist data for %d tickers (lookback=%d days)",
                 len(ticker_cik), args.lookback_days)
@@ -107,14 +121,23 @@ def main() -> int:
     from datetime import datetime, timedelta
     since_date = (datetime.utcnow() - timedelta(days=args.lookback_days)).strftime("%Y-%m-%d")
 
-    rate_limiter = TokenBucketRateLimiter(rate=8.0, burst=8)
+    rate_limiter = TokenBucketRateLimiter(rate=args.rate, burst=8)
     start_time = time.time()
+
+    conn = get_connection()
+    try:
+        ensure_schema(conn)
+        last_ok = {} if args.force_refresh else load_fetch_log(conn, "activist_fetch_log")
+    finally:
+        conn.close()
+    since_by_ticker = {t: incremental_since(last_ok.get(t), since_date) for t in ticker_cik}
     results = []
 
     with ThreadPoolExecutor(max_workers=args.max_workers) as executor:
         future_to_ticker = {
             executor.submit(
-                fetch_one_ticker, ticker, cik, rate_limiter, since_date, args.force_refresh
+                fetch_one_ticker, ticker, cik, rate_limiter, since_by_ticker[ticker],
+                args.force_refresh
             ): ticker
             for ticker, cik in ticker_cik.items()
         }

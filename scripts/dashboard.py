@@ -203,11 +203,34 @@ def load_stocks_from_database() -> dict:
     except Exception as exc:
         print(f'  Politician data not available: {exc}')
 
+    # Load large-stake (13D/13G) and fund-holding (13F) signals
+    activist_count = holdings_count = 0
+    try:
+        from invest.data.activist_db import _no_activist_data, compute_all_activist_signals
+        activist_signals = compute_all_activist_signals(conn)
+        for ticker in stocks:
+            signal = activist_signals.get(ticker) or _no_activist_data()
+            stocks[ticker]['activist'] = signal
+            activist_count += signal['has_data']
+    except Exception as exc:
+        print(f'  Activist data not available: {exc}')
+    try:
+        from invest.data.holdings_db import _no_holdings_data, compute_all_holdings_signals
+        holdings_signals = compute_all_holdings_signals(conn)
+        for ticker in stocks:
+            signal = holdings_signals.get(ticker) or _no_holdings_data()
+            stocks[ticker]['holdings'] = signal
+            holdings_count += signal['has_data']
+    except Exception as exc:
+        print(f'  Holdings data not available: {exc}')
+
     conn.close()
 
     print(f'Loaded {valuation_count} successful valuations, '
           f'{insider_count} insider signals, '
-          f'{politician_count} politician signals')
+          f'{politician_count} politician signals, '
+          f'{activist_count} large-stake signals, '
+          f'{holdings_count} fund-holding signals')
 
     return stocks
 

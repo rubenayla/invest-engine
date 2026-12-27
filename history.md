@@ -228,3 +228,15 @@ Yahoo's rows are now "Capital Expenditure" and "Operating Cash Flow", but severa
 The label fix above (commit `7043a19`) made the basic DCF combine the newest operating cash flow with the newest *reported* capital spending. Yahoo often omits the latter for the latest year, so about 25 stocks were valued on two different years. A 50-stock sample missed it; comparing all 1,722 stored results caught it. The DCF now uses Yahoo's free cash flow first and otherwise derives it within one year, and `growth_dcf` matches spending to revenue by year. **Lesson:** compare the full universe in a dry run before storing.
 
 Running the test suite had also been writing fixtures to whichever database `~/.invest_db_url` named: fake AAPL and GOOGL prices without statements, plus rows in `assets` and `fundamental_history`. `tests/conftest.py` now refuses every connection unless `TEST_DB_URL` names a disposable database. A fetch that returns empty statements no longer overwrites stored ones.
+
+## 2026-12-27 — Insider, 13D/13G, 13F and House trade pipelines repaired
+
+The four signal tables were empty after a database rebuild that only ran `--lite-fetch`, and the full fetchers would mostly have stored wrong or missing data:
+
+- **13D/13G:** SEC renamed the forms from "SC 13D" to "SCHEDULE 13D" in December 2024 and moved them to structured XML, so nothing newer was found. Filings a bank made about *other* companies were attributed to the bank. The signal counted amendments as extra holders and kept holders who had sold out.
+- **Form 4:** only the latest 20 filings per company were read. The unique key dropped the sale in an exercise-and-sell of equal size, and all rows for a second share class (GOOG/GOOGL). Purchases a company made in another company counted as its own insider buying. History now comes from SEC's quarterly data sets, and later runs only fetch new filings.
+- **13F:** two of six fund identifiers were wrong, most holdings tables were missed because filers choose the file name, there was no CUSIP-to-ticker map, values were 1000 times too high for filings since 2023, and put options counted as shares held. Amendments are now applied.
+- **House trades:** the parser could combine one row's ticker with the next row's date or type. Failed downloads were recorded as done and never retried.
+- **Dashboard:** it never loaded the 13D/13G and 13F signals, the insider history query used column names that do not exist, and health omitted politician trades.
+
+Databases filled by an earlier version need one `--force-refresh` run of the insider, activist, holdings and politician fetchers; the unique keys migrate automatically. Remaining limits: House filings made on paper cannot be read, Senate trades are not covered, and joint filers who each report the same sale are counted twice in sell counts.

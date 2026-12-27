@@ -26,12 +26,12 @@ from invest.data.db import get_connection
 from invest.data.insider_fetcher import TokenBucketRateLimiter
 from invest.data.holdings_fetcher import (
     fetch_holdings_for_fund,
-    load_cusip_map,
+    get_cusip_map,
     load_smart_money_funds,
 )
 from invest.data.holdings_db import (
     ensure_schema,
-    get_known_accessions,
+    get_known_filing_dates,
     insert_holdings,
     log_fetch,
 )
@@ -51,15 +51,12 @@ def fetch_one_fund(
 
     conn = get_connection()
     try:
-        ensure_schema(conn)
-
-        # Use filing_date as dedup key (not accession)
-        known = set() if force_refresh else get_known_accessions(conn, fund_cik)
+        known = set() if force_refresh else get_known_filing_dates(conn, fund_cik)
 
         holdings = fetch_holdings_for_fund(
             fund_name, fund_cik,
             rate_limiter=rate_limiter,
-            known_accessions=known,
+            known_filing_dates=known,
             cusip_map=cusip_map,
         )
 
@@ -72,6 +69,7 @@ def fetch_one_fund(
     except Exception as exc:
         logger.warning("Failed %s: %s", fund_name, exc)
         try:
+            conn.rollback()
             log_fetch(conn, fund_cik, fund_name, filing_count=0, status=f"error: {exc}")
         except Exception:
             pass
@@ -95,12 +93,22 @@ def main() -> int:
         logger.error("No funds found in smart_money_funds.json")
         return 1
 
-    cusip_map = load_cusip_map()
+    from invest.data.stock_data_reader import StockDataReader
+
+    rate_limiter = TokenBucketRateLimiter(rate=8.0, burst=8)
+    conn = get_connection()
+    try:
+        ensure_schema(conn)
+    finally:
+        conn.close()
+    cusip_map = get_cusip_map(StockDataReader().get_all_tickers(), rate_limiter)
+    if not cusip_map:
+        logger.error("No CUSIP mappings: holdings could not be matched to tickers")
+        return 1
     logger.info("Loaded %d CUSIP->ticker mappings", len(cusip_map))
 
     logger.info("Fetching holdings for %d funds", len(funds))
 
-    rate_limiter = TokenBucketRateLimiter(rate=8.0, burst=8)
     start_time = time.time()
     results = []
 

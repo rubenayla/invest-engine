@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Set, Tuple
 
 import psycopg2.extensions
+from psycopg2.extras import execute_values
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +37,8 @@ HIGH_SIGNAL_POLITICIANS: Dict[Tuple[str, str], float] = {
     ('Tuberville, Tommy', 'P'): 0.3,
     ('Tuberville, Tommy', 'S'): 3.5,
     # Crenshaw — uniform pending individual backtest
-    ('Crenshaw, Dan', 'P'): 1.5,
-    ('Crenshaw, Dan', 'S'): 1.5,
+    ('Crenshaw, Daniel', 'P'): 1.5,
+    ('Crenshaw, Daniel', 'S'): 1.5,
     # Gottheimer — uniform pending individual backtest
     ('Gottheimer, Josh', 'P'): 1.5,
     ('Gottheimer, Josh', 'S'): 1.5,
@@ -138,14 +139,15 @@ def ensure_schema(conn) -> None:
 
 
 def get_known_doc_ids(conn, year: int | None = None) -> Set[str]:
-    """Return doc_ids already processed (success or skip)."""
+    """Return doc_ids that need no further processing. Failed ones are retried."""
     try:
         cur = conn.cursor()
         if year is None:
-            cur.execute("SELECT doc_id FROM politician_trades_fetch_log")
+            cur.execute("SELECT doc_id FROM politician_trades_fetch_log WHERE status NOT LIKE 'error%'")
         else:
             cur.execute(
-                "SELECT doc_id FROM politician_trades_fetch_log WHERE year = %s",
+                "SELECT doc_id FROM politician_trades_fetch_log "
+                "WHERE year = %s AND status NOT LIKE 'error%%'",
                 (year,),
             )
         return {row[0] for row in cur.fetchall()}
@@ -157,37 +159,26 @@ def get_known_doc_ids(conn, year: int | None = None) -> Set[str]:
 def insert_trades(conn, trades: List[Dict[str, Any]]) -> int:
     """Insert trades, ignoring duplicates. Returns count inserted.
 
-    Uses per-row savepoints so a single bad row doesn't roll back the batch.
+    One statement per batch: some filings list thousands of trades, and a round
+    trip per row takes minutes over a tunnelled connection.
     """
-    inserted = 0
+    if not trades:
+        return 0
     cur = conn.cursor()
-    for idx, t in enumerate(trades):
-        sp = f'sp_pt_{idx}'
-        cur.execute(f'SAVEPOINT {sp}')
-        try:
-            cur.execute("""
-                INSERT INTO politician_trades
-                (ticker, politician_name, party, chamber, state_district,
-                 transaction_date, disclosure_date, transaction_type,
-                 amount_min, amount_max, asset_description, doc_id, source)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT DO NOTHING
-            """, (
-                t['ticker'], t['politician_name'], t.get('party'),
-                t['chamber'], t.get('state_district'),
-                t['transaction_date'], t['disclosure_date'],
-                t['transaction_type'],
-                t.get('amount_min'), t.get('amount_max'),
-                t.get('asset_description'), t['doc_id'],
-                t.get('source', 'house_clerk'),
-            ))
-            inserted += cur.rowcount
-            cur.execute(f'RELEASE SAVEPOINT {sp}')
-        except Exception as exc:
-            logger.debug('insert_trades row failed (%s): %s', t.get('ticker'), exc)
-            cur.execute(f'ROLLBACK TO SAVEPOINT {sp}')
+    inserted = execute_values(cur, """
+        INSERT INTO politician_trades
+        (ticker, politician_name, party, chamber, state_district,
+         transaction_date, disclosure_date, transaction_type,
+         amount_min, amount_max, asset_description, doc_id, source)
+        VALUES %s ON CONFLICT DO NOTHING RETURNING id
+    """, [(
+        t['ticker'], t['politician_name'], t.get('party'), t['chamber'],
+        t.get('state_district'), t['transaction_date'], t['disclosure_date'],
+        t['transaction_type'], t.get('amount_min'), t.get('amount_max'),
+        t.get('asset_description'), t['doc_id'], t.get('source', 'house_clerk'),
+    ) for t in trades], page_size=1000, fetch=True)
     conn.commit()
-    return inserted
+    return len(inserted)
 
 
 def log_doc(

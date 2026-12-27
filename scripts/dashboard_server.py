@@ -331,6 +331,7 @@ def get_db_health() -> dict:
         "insider": "insider_transactions",
         "activist": "activist_stakes",
         "holdings": "fund_holdings",
+        "politician": "politician_trades",
     }
     sec_health = {}
     for name, table in sec_tables.items():
@@ -721,9 +722,9 @@ async def api_insider_history(request: Request) -> JSONResponse:
         snapshot_rows = []
         try:
             cursor.execute("""
-                SELECT date, insider_score, insider_buy_count, insider_sell_count,
-                       insider_net_buy_pct, insider_sell_trend, insider_buy_trend,
-                       insider_cluster_score, insider_dollar_conviction
+                SELECT date, insider_score, buy_count, sell_count,
+                       net_buy_pct, sell_trend, buy_trend,
+                       cluster_score, dollar_conviction
                 FROM insider_signal_history
                 WHERE ticker = %s AND insider_score IS NOT NULL
                 ORDER BY date

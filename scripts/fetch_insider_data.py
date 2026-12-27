@@ -24,8 +24,12 @@ from invest.config.logging_config import setup_logging
 from invest.data.db import get_connection
 from invest.data.insider_fetcher import (
     TokenBucketRateLimiter,
+    _sec_get,
     fetch_insider_data_for_ticker,
+    list_insider_bulk_quarters,
     load_cik_map,
+    parse_insider_bulk_zip,
+    quarter_end,
 )
 from invest.data.insider_db import (
     ensure_schema,
@@ -33,6 +37,11 @@ from invest.data.insider_db import (
     insert_transactions,
     log_fetch,
 )
+from invest.data.signal_tables import incremental_since, load_fetch_log
+
+# Below this many never-fetched tickers, per-company requests are quicker than
+# downloading the quarterly data sets.
+BULK_MIN_NEW_TICKERS = 25
 
 logger = logging.getLogger(__name__)
 
@@ -47,31 +56,66 @@ def fetch_one_ticker(
     """Fetch insider data for a single ticker. Returns summary dict."""
     conn = get_connection()
     try:
-        ensure_schema(conn)
         known = set() if force_refresh else get_known_accessions(conn, ticker)
 
+        failures: list[str] = []
         txns = fetch_insider_data_for_ticker(
             ticker, cik,
             rate_limiter=rate_limiter,
             since_date=since_date,
             known_accessions=known,
+            failures=failures,
         )
 
         inserted = 0
         if txns:
             inserted = insert_transactions(conn, txns)
 
-        log_fetch(conn, ticker, cik, form4_count=len(txns), status="ok")
+        # Anything but 'ok' makes the next run repeat this ticker's full window.
+        status = f"partial: {len(failures)} filings failed" if failures else "ok"
+        log_fetch(conn, ticker, cik, form4_count=len(txns), status=status)
         return {"ticker": ticker, "transactions": len(txns), "inserted": inserted}
     except Exception as exc:
         logger.warning("Failed %s: %s", ticker, exc)
         try:
+            conn.rollback()
             log_fetch(conn, ticker, cik, form4_count=0, status=f"error: {exc}")
         except Exception:
             pass
         return {"ticker": ticker, "error": str(exc)}
     finally:
         conn.close()
+
+
+def load_bulk_history(
+    ticker_cik: dict[str, str],
+    since_date: str,
+    rate_limiter: TokenBucketRateLimiter,
+) -> str | None:
+    """Load SEC's quarterly data sets covering ``since_date`` onwards.
+
+    Returns the last day covered, or None when nothing was loaded, so the
+    per-company fetch only has to add filings made after it.
+    """
+    cik_to_tickers: dict[str, list[str]] = {}
+    for ticker, cik in ticker_cik.items():
+        cik_to_tickers.setdefault(cik.lstrip("0"), []).append(ticker)
+
+    quarters = [(q, url) for q, url in list_insider_bulk_quarters(rate_limiter)
+                if quarter_end(q) >= since_date]
+    if not quarters:
+        return None
+
+    conn = get_connection()
+    try:
+        for quarter, url in quarters:
+            txns = parse_insider_bulk_zip(_sec_get(url, rate_limiter), cik_to_tickers)
+            txns = [t for t in txns if t["filing_date"] >= since_date]
+            insert_transactions(conn, txns)
+            logger.info("Bulk %s: %d transactions", quarter, len(txns))
+    finally:
+        conn.close()
+    return quarter_end(quarters[0][0])
 
 
 def main() -> int:
@@ -83,8 +127,12 @@ def main() -> int:
                         help="How far back to look for filings (default: 730)")
     parser.add_argument("--force-refresh", action="store_true",
                         help="Re-fetch even if accessions are already known")
-    parser.add_argument("--max-workers", type=int, default=4,
-                        help="Max concurrent ticker fetches (default: 4)")
+    parser.add_argument("--max-workers", type=int, default=8,
+                        help="Max concurrent ticker fetches (default: 8)")
+    parser.add_argument("--no-bulk", action="store_true",
+                        help="Never use SEC's quarterly data sets for history")
+    parser.add_argument("--rate", type=float, default=8.0,
+                        help="Requests per second (SEC allows 10 in total; default: 8)")
     args = parser.parse_args()
 
     cik_map = load_cik_map()
@@ -107,8 +155,9 @@ def main() -> int:
             ticker_cik = {t: cik_map[t] for t in universe if t in cik_map}
             logger.info("Scoped to %d tickers in DB universe (of %d in CIK map)",
                         len(ticker_cik), len(cik_map))
-        except Exception:
-            ticker_cik = cik_map
+        except Exception as exc:
+            logger.error("Cannot read the ticker universe: %s", exc)
+            return 1
 
     logger.info("Fetching insider data for %d tickers (lookback=%d days)",
                 len(ticker_cik), args.lookback_days)
@@ -116,14 +165,34 @@ def main() -> int:
     from datetime import datetime, timedelta
     since_date = (datetime.utcnow() - timedelta(days=args.lookback_days)).strftime("%Y-%m-%d")
 
-    rate_limiter = TokenBucketRateLimiter(rate=8.0, burst=8)
+    rate_limiter = TokenBucketRateLimiter(rate=args.rate, burst=8)
     start_time = time.time()
+
+    conn = get_connection()
+    try:
+        ensure_schema(conn)
+        last_ok = {} if args.force_refresh else load_fetch_log(conn, "insider_fetch_log")
+    finally:
+        conn.close()
+
+    new_tickers = {t: c for t, c in ticker_cik.items() if t not in last_ok}
+    new_since = since_date
+    if len(new_tickers) >= BULK_MIN_NEW_TICKERS and not args.no_bulk:
+        try:
+            new_since = load_bulk_history(new_tickers, since_date, rate_limiter) or since_date
+        except Exception as exc:
+            logger.warning("Bulk history unavailable, fetching per company: %s", exc)
+    since_by_ticker = {
+        t: incremental_since(last_ok[t], since_date) if t in last_ok else new_since
+        for t in ticker_cik
+    }
     results = []
 
     with ThreadPoolExecutor(max_workers=args.max_workers) as executor:
         future_to_ticker = {
             executor.submit(
-                fetch_one_ticker, ticker, cik, rate_limiter, since_date, args.force_refresh
+                fetch_one_ticker, ticker, cik, rate_limiter, since_by_ticker[ticker],
+                args.force_refresh
             ): ticker
             for ticker, cik in ticker_cik.items()
         }

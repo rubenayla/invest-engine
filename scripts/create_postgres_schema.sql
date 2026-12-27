@@ -292,8 +292,10 @@ CREATE TABLE IF NOT EXISTS insider_transactions (
     price_per_share DOUBLE PRECISION,
     shares_owned_after DOUBLE PRECISION,
     is_open_market INTEGER DEFAULT 0,
-    UNIQUE(accession_number, reporter_name, transaction_date, shares)
+    line_no INTEGER
 );
+CREATE UNIQUE INDEX IF NOT EXISTS uq_insider_filing_line
+    ON insider_transactions(ticker, accession_number, line_no);
 
 CREATE TABLE IF NOT EXISTS insider_fetch_log (
     ticker TEXT PRIMARY KEY,
@@ -314,9 +316,10 @@ CREATE TABLE IF NOT EXISTS activist_stakes (
     shares_held DOUBLE PRECISION,
     percent_of_class DOUBLE PRECISION,
     purpose_text TEXT,
-    is_activist INTEGER DEFAULT 0,
-    UNIQUE(accession_number, holder_name)
+    is_activist INTEGER DEFAULT 0
 );
+CREATE UNIQUE INDEX IF NOT EXISTS uq_activist_filing_holder
+    ON activist_stakes(ticker, accession_number, holder_name);
 
 CREATE TABLE IF NOT EXISTS activist_fetch_log (
     ticker TEXT PRIMARY KEY,

@@ -6,11 +6,12 @@ and computes aggregate holdings signals.
 """
 
 import logging
-import psycopg2
-import psycopg2.extras
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Set
+
+import psycopg2.extensions
+from psycopg2.extras import execute_values
 
 logger = logging.getLogger(__name__)
 
@@ -61,28 +62,25 @@ def ensure_schema(conn) -> None:
 
 
 def insert_holdings(conn, holdings: List[Dict[str, Any]]) -> int:
-    """Insert holdings, ignoring duplicates. Returns count inserted."""
-    inserted = 0
+    """Store holdings, replacing each fund quarter as a whole. Returns row count."""
+    if not holdings:
+        return 0
     cur = conn.cursor()
-    for h in holdings:
-        try:
-            cur.execute("""
-                INSERT INTO fund_holdings
-                (fund_name, fund_cik, filing_date, quarter, cusip,
-                 ticker, issuer_name, shares, value_usd)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT DO NOTHING
-            """, (
-                h["fund_name"], h["fund_cik"], h["filing_date"],
-                h["quarter"], h["cusip"], h.get("ticker", ""),
-                h.get("issuer_name", ""), h.get("shares"),
-                h.get("value_usd"),
-            ))
-            inserted += cur.rowcount
-        except Exception:
-            conn.rollback()
+    execute_values(cur, """
+        DELETE FROM fund_holdings h USING (VALUES %s) AS q(fund_cik, quarter)
+        WHERE h.fund_cik = q.fund_cik AND h.quarter = q.quarter
+    """, sorted({(h["fund_cik"], h["quarter"]) for h in holdings}))
+    execute_values(cur, """
+        INSERT INTO fund_holdings
+        (fund_name, fund_cik, filing_date, quarter, cusip,
+         ticker, issuer_name, shares, value_usd)
+        VALUES %s
+    """, [(
+        h["fund_name"], h["fund_cik"], h["filing_date"], h["quarter"], h["cusip"],
+        h.get("ticker", ""), h.get("issuer_name", ""), h.get("shares"), h.get("value_usd"),
+    ) for h in holdings], page_size=5000)
     conn.commit()
-    return inserted
+    return len(holdings)
 
 
 def log_fetch(conn, fund_cik: str, fund_name: str,
@@ -102,8 +100,8 @@ def log_fetch(conn, fund_cik: str, fund_name: str,
     conn.commit()
 
 
-def get_known_accessions(conn, fund_cik: str) -> Set[str]:
-    """Get set of filing dates already stored for a fund (used as dedup key)."""
+def get_known_filing_dates(conn, fund_cik: str) -> Set[str]:
+    """Get the filing dates already stored for a fund."""
     try:
         cur = conn.cursor()
         cur.execute(
@@ -117,15 +115,9 @@ def get_known_accessions(conn, fund_cik: str) -> Set[str]:
         return set()
 
 
-def compute_holdings_signal(conn, ticker: str) -> Dict[str, Any]:
-    """
-    Compute aggregate institutional holdings signal for a ticker.
-
-    Returns dict with: has_data, smart_money_holders, total_smart_money_shares,
-    total_smart_money_value_usd, quarter_change, notable_holders,
-    new_positions, exited_positions.
-    """
-    no_data = {
+def _no_holdings_data() -> Dict[str, Any]:
+    """Fresh "not held" signal dict (one per ticker, never shared)."""
+    return {
         "has_data": False,
         "smart_money_holders": 0,
         "total_smart_money_shares": 0,
@@ -136,81 +128,71 @@ def compute_holdings_signal(conn, ticker: str) -> Dict[str, Any]:
         "exited_positions": [],
     }
 
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT 1 FROM fund_holdings LIMIT 1")
-    except Exception:
-        conn.rollback()
-        return no_data
 
-    # Get the two most recent quarters for this ticker
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT DISTINCT quarter FROM fund_holdings
-        WHERE ticker = %s AND ticker != ''
-        ORDER BY quarter DESC
-        LIMIT 2
-    """, (ticker,))
-    quarters = cur.fetchall()
+def _aggregate_holding_rows(rows) -> Dict[str, Any]:
+    """Aggregate one ticker's rows into a signal dict.
 
-    if not quarters:
-        return no_data
-
-    latest_q = quarters[0][0]
-    prev_q = quarters[1][0] if len(quarters) > 1 else None
-
-    # Latest quarter holdings
-    cur.execute("""
-        SELECT fund_name, fund_cik, shares, value_usd
-        FROM fund_holdings
-        WHERE ticker = %s AND quarter = %s
-    """, (ticker, latest_q))
-    latest_rows = cur.fetchall()
-
-    if not latest_rows:
-        return no_data
-
-    total_shares = 0.0
+    ``rows`` are (fund_name, shares, value_usd, period, has_previous), where
+    period 1 is the fund's own latest quarter and 2 the one before. Each fund is
+    compared with itself, so a fund that sold out counts as an exit instead of
+    its old position being reported as current.
+    """
+    latest: Dict[str, float] = {}
+    previous: Dict[str, float] = {}
+    comparable = set()
     total_value = 0.0
-    holders = []
+    for fund, shares, value_usd, period, has_previous in rows:
+        side = latest if period == 1 else previous
+        side[fund] = side.get(fund, 0.0) + (shares or 0.0)
+        if has_previous:
+            comparable.add(fund)
+        if period == 1:
+            total_value += value_usd or 0.0
 
-    for fund_name, fund_cik, shares, value_usd in latest_rows:
-        holders.append(fund_name)
-        if shares:
-            total_shares += shares
-        if value_usd:
-            total_value += value_usd
-
-    # Compare with previous quarter if available
-    quarter_change = None
-    new_positions = []
-    exited_positions = []
-
-    if prev_q:
-        cur.execute("""
-            SELECT fund_name, fund_cik, shares
-            FROM fund_holdings
-            WHERE ticker = %s AND quarter = %s
-        """, (ticker, prev_q))
-        prev_rows = cur.fetchall()
-
-        prev_holders = {r[0] for r in prev_rows}
-        latest_holders = {r[0] for r in latest_rows}
-        prev_total = sum(r[2] for r in prev_rows if r[2])
-
-        new_positions = sorted(latest_holders - prev_holders)
-        exited_positions = sorted(prev_holders - latest_holders)
-
-        if prev_total > 0:
-            quarter_change = round(total_shares - prev_total)
-
+    change = None
+    if comparable:
+        change = round(sum(latest.get(f, 0.0) - previous.get(f, 0.0) for f in comparable))
     return {
         "has_data": True,
-        "smart_money_holders": len(holders),
-        "total_smart_money_shares": round(total_shares),
+        "smart_money_holders": len(latest),
+        "total_smart_money_shares": round(sum(latest.values())),
         "total_smart_money_value_usd": round(total_value),
-        "quarter_change": quarter_change,
-        "notable_holders": sorted(set(holders)),
-        "new_positions": new_positions,
-        "exited_positions": exited_positions,
+        "quarter_change": change,
+        # Largest position first: the dashboard names the first two.
+        "notable_holders": sorted(latest, key=lambda f: -latest[f]),
+        "new_positions": sorted((latest.keys() - previous.keys()) & comparable),
+        "exited_positions": sorted(previous.keys() - latest.keys()),
     }
+
+
+def compute_all_holdings_signals(conn, ticker: str | None = None) -> Dict[str, Dict[str, Any]]:
+    """Compute {ticker: signal} in one query, for all tickers or just one.
+
+    Tickers no tracked fund held in its last two quarters are omitted; callers
+    should default those to _no_holdings_data().
+    """
+    cur = conn.cursor(cursor_factory=psycopg2.extensions.cursor)
+    try:
+        cur.execute("""
+            WITH periods AS (
+                SELECT fund_cik, quarter,
+                       ROW_NUMBER() OVER (PARTITION BY fund_cik ORDER BY quarter DESC) AS period,
+                       COUNT(*) OVER (PARTITION BY fund_cik) > 1 AS has_previous
+                FROM (SELECT DISTINCT fund_cik, quarter FROM fund_holdings) q
+            )
+            SELECT h.ticker, h.fund_name, h.shares, h.value_usd, p.period, p.has_previous
+            FROM fund_holdings h JOIN periods p USING (fund_cik, quarter)
+            WHERE p.period <= 2 AND h.ticker <> '' AND (%s::text IS NULL OR h.ticker = %s)
+        """, (ticker, ticker))
+    except Exception:
+        conn.rollback()
+        return {}
+    by_ticker: Dict[str, list] = {}
+    for row in cur.fetchall():
+        by_ticker.setdefault(row[0], []).append(row[1:])
+    return {t: _aggregate_holding_rows(rows) for t, rows in by_ticker.items()}
+
+
+def compute_holdings_signal(conn, ticker: str) -> Dict[str, Any]:
+    """Compute the institutional holdings signal for one ticker."""
+    return compute_all_holdings_signals(conn, ticker).get(ticker) or _no_holdings_data()

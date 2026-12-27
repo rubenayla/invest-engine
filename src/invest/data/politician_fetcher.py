@@ -23,7 +23,6 @@ import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
-from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import pypdf
@@ -34,23 +33,23 @@ USER_AGENT = 'InvestAnalyzer admin@example.com'
 HOUSE_BULK_URL = 'https://disclosures-clerk.house.gov/public_disc/financial-pdfs/{year}FD.zip'
 HOUSE_PDF_URL = 'https://disclosures-clerk.house.gov/public_disc/ptr-pdfs/{year}/{doc_id}.pdf'
 
-# Map common amount-band labels to (min, max) in dollars.
-AMOUNT_BANDS: Dict[str, tuple] = {
-    '$1,001 - $15,000': (1_001, 15_000),
-    '$15,001 - $50,000': (15_001, 50_000),
-    '$50,001 - $100,000': (50_001, 100_000),
-    '$100,001 - $250,000': (100_001, 250_000),
-    '$250,001 - $500,000': (250_001, 500_000),
-    '$500,001 - $1,000,000': (500_001, 1_000_000),
-    '$1,000,001 - $5,000,000': (1_000_001, 5_000_000),
-    '$5,000,001 - $25,000,000': (5_000_001, 25_000_000),
-    '$25,000,001 - $50,000,000': (25_000_001, 50_000_000),
-    'Over $50,000,000': (50_000_001, None),
-}
-
-TICKER_RE = re.compile(r'\(([A-Z]{1,5}(?:\.[A-Z]{1,2})?)\)')
-DATE_RE = re.compile(r'(\d{2}/\d{2}/\d{4})')
-TX_TYPE_RE = re.compile(r'\b([PSE])\b')  # P=Purchase, S=Sale (full), E=Exchange
+# One transaction in the extracted PDF text, e.g.
+#   Common Stock (AVGO) [ST] S (partial) 09/24/202610/02/2026$1,001 - $15,000
+TRADE_RE = re.compile(
+    r'\((?P<ticker>[A-Z]{1,5}(?:[./-][A-Z]{1,2})?)\)\s*'
+    r'\[(?P<asset>[A-Z]{2})\]\s*'
+    r'(?P<type>[PSE])(?:\s*\(partial\))?\s*'
+    r'(?P<traded>\d{2}/\d{2}/\d{4})\s*(?P<notified>\d{2}/\d{2}/\d{4})\s*'
+    r'(?P<over>Over\s*)?\$(?P<low>[\d,]+)(?:\s*-\s*\$(?P<high>[\d,]+))?'
+)
+# Page footers and headers can fall in the middle of a transaction.
+PAGE_BREAK_RE = re.compile(
+    r'Filing ID #\d+|ID Owner Asset Transaction\s*Type\s*Date Notification\s*Date\s*'
+    r'Amount Cap\.\s*Gains >\s*\$200\?'
+)
+# Asset codes that are not a position in the company's shares: corporate bonds
+# and government securities.
+NON_EQUITY_ASSETS = {'CS', 'GS'}
 
 
 class TokenBucketRateLimiter:
@@ -74,6 +73,10 @@ class TokenBucketRateLimiter:
                     self._tokens -= 1.0
                     return
             time.sleep(0.05)
+
+
+class ScannedPtrError(Exception):
+    """The PTR was filed on paper, so its PDF holds images and no text."""
 
 
 @dataclass
@@ -135,95 +138,64 @@ def fetch_and_parse_ptr_pdf(
     rate_limiter.acquire()
     url = HOUSE_PDF_URL.format(year=entry.year, doc_id=entry.doc_id)
     req = Request(url, headers={'User-Agent': USER_AGENT})
-    try:
-        with urlopen(req, timeout=60) as resp:
-            pdf_bytes = resp.read()
-    except (HTTPError, URLError) as exc:
-        logger.debug('PDF fetch failed %s: %s', url, exc)
-        return []
+    # Errors propagate so the caller logs the document as failed and retries it.
+    with urlopen(req, timeout=60) as resp:
+        pdf_bytes = resp.read()
 
-    try:
-        reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
-        text = '\n'.join(page.extract_text() or '' for page in reader.pages)
-    except Exception as exc:
-        logger.debug('PDF parse failed %s: %s', url, exc)
-        return []
+    reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+    text = '\n'.join(page.extract_text() or '' for page in reader.pages)
+    if not text.strip():
+        raise ScannedPtrError(entry.doc_id)
 
     return _extract_trades_from_text(text, entry)
 
 
 def _extract_trades_from_text(text: str, entry: PtrIndexEntry) -> List[Dict[str, Any]]:
-    """Heuristic line-based parser for PTR PDF text."""
+    """Extract every listed-equity transaction from a PTR's text.
+
+    Each transaction is matched as one unit, so a date, type or amount can never
+    be taken from a neighbouring row.
+    """
+    text = PAGE_BREAK_RE.sub(' ', text.replace('\x00', ''))
+    text = re.sub(r'\s+', ' ', text)
+    matches = list(TRADE_RE.finditer(text))
+
     trades: List[Dict[str, Any]] = []
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-
-    # Trade rows in PTR PDFs typically span 2-3 lines; we scan a sliding window
-    # joining lines until we find ticker + transaction type + dates + amount.
-    i = 0
-    while i < len(lines):
-        # Take a 4-line window joined as one logical row
-        window = ' '.join(lines[i:i + 4])
-        ticker_match = TICKER_RE.search(window)
-        if not ticker_match:
-            i += 1
+    for i, m in enumerate(matches):
+        if m['asset'] in NON_EQUITY_ASSETS:
+            continue
+        next_start = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        note = text[m.end():min(next_start, m.end() + 300)]
+        # Buying puts is a bearish bet, so neither side of a put trade can be
+        # counted as buying or selling the stock.
+        if m['asset'] == 'OP' and re.search(r'\bputs?\b', note, re.IGNORECASE):
             continue
 
-        ticker = ticker_match.group(1)
-        # Skip windows that are clearly not a transaction row
-        if ticker in {'ID', 'PTR', 'STOCK'}:
-            i += 1
-            continue
-
-        tx_type = _find_tx_type(window, ticker_match.end())
-        dates = DATE_RE.findall(window)
-        if not tx_type or len(dates) < 2:
-            i += 1
-            continue
-
-        amount_min, amount_max = _find_amount(window)
-        if amount_min is None and amount_max is None:
-            i += 1
-            continue
-
-        tx_date = _normalize_date(dates[0])
-        disc_date = _normalize_date(dates[1])
+        tx_date = _normalize_date(m['traded'])
+        disc_date = _normalize_date(m['notified'])
         # Sanity rewind: PDFs occasionally have transaction year typo'd to
         # match the disclosure year. Disclosure must be on/after the trade.
         if tx_date > disc_date:
             tx_date = _rewind_year(tx_date)
 
+        low = float(m['low'].replace(',', ''))
         trades.append({
-            'ticker': ticker,
+            'ticker': re.sub(r'[./]', '-', m['ticker']),
             'politician_name': entry.politician_name,
             'party': None,  # Not in House XML; could enrich later
             'chamber': 'House',
             'state_district': entry.state_district,
             'transaction_date': tx_date,
             'disclosure_date': disc_date,
-            'transaction_type': tx_type,
-            'amount_min': amount_min,
-            'amount_max': amount_max,
-            'asset_description': window[:200],
+            'transaction_type': m['type'],
+            'amount_min': low + 1 if m['over'] else low,
+            'amount_max': float(m['high'].replace(',', '')) if m['high'] else None,
+            'asset_description': text[max(0, m.start() - 60):m.end()][:200],
             'doc_id': entry.doc_id,
             'source': 'house_clerk',
         })
-        i += 2  # advance past this row (rows usually take ~2 lines)
 
     return _dedupe_trades(trades)
-
-
-def _find_tx_type(window: str, after_pos: int) -> Optional[str]:
-    """Locate P/S/E transaction-type marker after the ticker mention."""
-    tail = window[after_pos:after_pos + 80]
-    match = TX_TYPE_RE.search(tail)
-    return match.group(1) if match else None
-
-
-def _find_amount(window: str) -> tuple:
-    for label, (lo, hi) in AMOUNT_BANDS.items():
-        if label in window:
-            return (lo, hi)
-    return (None, None)
 
 
 def _normalize_date(mdY: str) -> str:
